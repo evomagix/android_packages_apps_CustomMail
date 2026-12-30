@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 CustomOS
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <string name="app_name">Mail</string>
+    <string name="welcome_title">CustomOS Mail</string>
+    <string name="welcome_desc">Private, fast native IMAP/SMTP email client with Keystore AES-256 credentials and built-in tracker blocking.</string>
+    <string name="add_account">Add account</string>
+    <string name="manage_accounts">Accounts</string>
+    <string name="compose">Compose</string>
+    <string name="search_mail">Search messages…</string>
+    <string name="folder_inbox">Inbox</string>
+    <string name="folder_sent">Sent</string>
+    <string name="folder_drafts">Drafts</string>
+    <string name="folder_trash">Trash</string>
+    <string name="empty_folder">No messages in this folder</string>
+    <string name="provider_hint">Tip: Gmail, Outlook &amp; iCloud accounts with 2FA require an App Password for IMAP/SMTP.</string>
+    <string name="display_name">Name</string>
+    <string name="email_address">Email address</string>
+    <string name="password_app">Password / App password</string>
+    <string name="imap_host">IMAP host</string>
+    <string name="imap_port">IMAP port</string>
+    <string name="smtp_host">SMTP host</string>
+    <string name="smtp_port">SMTP port</string>
+    <string name="use_starttls">Use STARTTLS (587)</string>
+    <string name="test_and_save">Verify &amp; Save</string>
+    <string name="cancel">Cancel</string>
+    <string name="delete">Delete</string>
+    <string name="reply">Reply</string>
+    <string name="forward">Forward</string>
+    <string name="send">Send</string>
+    <string name="to_hint">To (email@domain.com)</string>
+    <string name="subject_hint">Subject</string>
+    <string name="body_hint">Write your message…</string>
+    <string name="trackers_blocked">Trackers &amp; remote images blocked</string>
+    <string name="load_remote_images">Load remote images</string>
+    <string name="remote_images_loaded">Remote images enabled</string>
+    <string name="sent_ok">Message sent</string>
+    <string name="loading_message">Loading message…</string>
+    <string name="no_subject">(No subject)</string>
+</resources>

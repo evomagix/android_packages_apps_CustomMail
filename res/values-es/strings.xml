@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+     SPDX-FileCopyrightText: 2026 CustomOS
+     SPDX-License-Identifier: Apache-2.0
+-->
+<resources>
+    <string name="app_name">Correo</string>
+    <string name="welcome_title">Correo CustomOS</string>
+    <string name="welcome_desc">Cliente nativo IMAP/SMTP rápido y privado, con credenciales cifradas en Keystore AES-256 y bloqueo de rastreadores.</string>
+    <string name="add_account">Añadir cuenta</string>
+    <string name="manage_accounts">Cuentas</string>
+    <string name="compose">Redactar</string>
+    <string name="search_mail">Buscar correos…</string>
+    <string name="folder_inbox">Recibidos</string>
+    <string name="folder_sent">Enviados</string>
+    <string name="folder_drafts">Borradores</string>
+    <string name="folder_trash">Papelera</string>
+    <string name="empty_folder">No hay mensajes en esta carpeta</string>
+    <string name="provider_hint">Consejo: Gmail, Outlook e iCloud con verificación en 2 pasos requieren una Contraseña de aplicación para IMAP/SMTP.</string>
+    <string name="display_name">Nombre</string>
+    <string name="email_address">Correo electrónico</string>
+    <string name="password_app">Contraseña / Contraseña de app</string>
+    <string name="imap_host">Servidor IMAP</string>
+    <string name="imap_port">Puerto IMAP</string>
+    <string name="smtp_host">Servidor SMTP</string>
+    <string name="smtp_port">Puerto SMTP</string>
+    <string name="use_starttls">Usar STARTTLS (587)</string>
+    <string name="test_and_save">Verificar y guardar</string>
+    <string name="cancel">Cancelar</string>
+    <string name="delete">Eliminar</string>
+    <string name="reply">Responder</string>
+    <string name="forward">Reenviar</string>
+    <string name="send">Enviar</string>
+    <string name="to_hint">Para (correo@dominio.com)</string>
+    <string name="subject_hint">Asunto</string>
+    <string name="body_hint">Escribe tu mensaje…</string>
+    <string name="trackers_blocked">Rastreadores e imágenes externas bloqueadas</string>
+    <string name="load_remote_images">Cargar imágenes externas</string>
+    <string name="remote_images_loaded">Imágenes externas activas</string>
+    <string name="sent_ok">Mensaje enviado</string>
+    <string name="loading_message">Cargando mensaje…</string>
+    <string name="no_subject">(Sin asunto)</string>
+</resources>
