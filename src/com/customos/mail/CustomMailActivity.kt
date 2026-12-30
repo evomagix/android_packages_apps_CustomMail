@@ -5,6 +5,8 @@
 
 package com.customos.mail
 
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
 import android.provider.Settings
@@ -44,11 +46,13 @@ import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Drafts
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
 import androidx.compose.material.icons.rounded.Inbox
+import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MarkEmailUnread
 import androidx.compose.material.icons.rounded.Outbox
 import androidx.compose.material.icons.rounded.Refresh
@@ -102,6 +106,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -116,11 +121,25 @@ class CustomMailActivity : ComponentActivity() {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        handleOAuthRedirect(intent)
         val mailtoDraft = parseMailtoIntent(intent)
         setContent {
             CustomMailTheme {
                 CustomMailApp(initialDraft = mailtoDraft)
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleOAuthRedirect(intent)
+    }
+
+    private fun handleOAuthRedirect(intent: Intent?) {
+        val uri = intent?.data ?: return
+        if (uri.scheme == "com.customos.mail" && uri.path == "/oauth2redirect") {
+            OAuth2Manager.onRedirectUri(uri)
         }
     }
 
@@ -183,8 +202,10 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
             syncing = true
             try {
                 val fresh = withContext(Dispatchers.IO) {
-                    ImapSmtpClient.fetchHeaders(acc, selectedFolder)
+                    ImapSmtpClient.fetchHeaders(context, acc, selectedFolder)
                 }
+                // Reload accounts in case OAuth2 token was refreshed
+                accounts = MailAccountStore.loadAccounts(context)
                 headers = fresh
                 MailAccountStore.saveCachedHeaders(context, acc.id, selectedFolder.name, fresh)
             } catch (t: Throwable) {
@@ -201,7 +222,6 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
         syncCurrentFolder()
     }
 
-    // Compose screen
     composeDraft?.let { draft ->
         if (activeAccount != null) {
             ComposeScreen(
@@ -209,6 +229,7 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                 initial = draft,
                 onBack = { composeDraft = null },
                 onSent = {
+                    accounts = MailAccountStore.loadAccounts(context)
                     composeDraft = null
                     scope.launch { snackbar.showSnackbar(context.getString(R.string.sent_ok)) }
                 },
@@ -217,7 +238,6 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
         }
     }
 
-    // Reader screen
     openedMessage?.let { msg ->
         if (activeAccount != null) {
             MessageReaderScreen(
@@ -241,7 +261,7 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                 onToggleUnread = {
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            runCatching { ImapSmtpClient.setSeen(activeAccount, selectedFolder, msg.uid, false) }
+                            runCatching { ImapSmtpClient.setSeen(context, activeAccount, selectedFolder, msg.uid, false) }
                         }
                         headers = headers.map { if (it.uid == msg.uid) it.copy(seen = false) else it }
                         openedMessage = null
@@ -250,7 +270,7 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                 onDelete = {
                     scope.launch {
                         withContext(Dispatchers.IO) {
-                            runCatching { ImapSmtpClient.deleteMessage(activeAccount, selectedFolder, msg.uid) }
+                            runCatching { ImapSmtpClient.deleteMessage(context, activeAccount, selectedFolder, msg.uid) }
                         }
                         headers = headers.filterNot { it.uid == msg.uid }
                         openedMessage = null
@@ -269,8 +289,9 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                     Column {
                         Text(stringResource(R.string.app_name), fontWeight = FontWeight.Bold)
                         if (activeAccount != null) {
+                            val badge = if (activeAccount.authMethod != AuthMethod.PASSWORD) " · OAuth2" else ""
                             Text(
-                                activeAccount.email,
+                                activeAccount.email + badge,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -305,7 +326,6 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
         },
     ) { innerPadding ->
         if (activeAccount == null) {
-            // Welcome onboarding
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -380,7 +400,6 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
 
-                // Folder tabs
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -428,7 +447,7 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                                     }
                                     scope.launch(Dispatchers.IO) {
                                         runCatching {
-                                            ImapSmtpClient.setFlagged(activeAccount, selectedFolder, msg.uid, nextFlag)
+                                            ImapSmtpClient.setFlagged(context, activeAccount, selectedFolder, msg.uid, nextFlag)
                                         }
                                     }
                                 },
@@ -610,6 +629,7 @@ private fun MessageReaderScreen(
     onDelete: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
+    val context = LocalContext.current
     val dark = isSystemInDarkTheme()
     var body by remember { mutableStateOf<MailBody?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
@@ -618,7 +638,7 @@ private fun MessageReaderScreen(
     LaunchedEffect(header.uid) {
         try {
             body = withContext(Dispatchers.IO) {
-                ImapSmtpClient.fetchMessageBody(account, folder, header.uid)
+                ImapSmtpClient.fetchMessageBody(context, account, folder, header.uid)
             }
         } catch (t: Throwable) {
             error = t.message ?: "Failed to load message"
@@ -771,6 +791,7 @@ private fun ComposeScreen(
     onSent: () -> Unit,
 ) {
     BackHandler(onBack = onBack)
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var to by remember { mutableStateOf(initial.to) }
     var subject by remember { mutableStateOf(initial.subject) }
@@ -796,7 +817,7 @@ private fun ComposeScreen(
                                 error = null
                                 try {
                                     withContext(Dispatchers.IO) {
-                                        ImapSmtpClient.sendMail(account, to, subject, body)
+                                        ImapSmtpClient.sendMail(context, account, to, subject, body)
                                     }
                                     onSent()
                                 } catch (t: Throwable) {
@@ -864,11 +885,18 @@ private fun AddAccountDialog(
     onDismiss: () -> Unit,
     onAccountAdded: (MailAccount) -> Unit,
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var preset by remember { mutableStateOf(MailProviderPreset.GMAIL) }
+    var authMethod by remember { mutableStateOf(preset.defaultAuth) }
     var displayName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
+    var oauthClientId by remember {
+        mutableStateOf(
+            if (authMethod != AuthMethod.PASSWORD) OAuth2Manager.getSavedClientId(context, authMethod) else "",
+        )
+    }
     var imapHost by remember { mutableStateOf(preset.imapHost) }
     var imapPort by remember { mutableStateOf(preset.imapPort.toString()) }
     var smtpHost by remember { mutableStateOf(preset.smtpHost) }
@@ -876,6 +904,68 @@ private fun AddAccountDialog(
     var startTls by remember { mutableStateOf(preset.smtpStartTls) }
     var testing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    // Listen for OAuth2 PKCE browser callback
+    LaunchedEffect(Unit) {
+        OAuth2Manager.redirectEvents.collectLatest { uri ->
+            val session = OAuth2Manager.pendingSession ?: return@collectLatest
+            val errParam = uri.getQueryParameter("error_description") ?: uri.getQueryParameter("error")
+            if (!errParam.isNullOrBlank()) {
+                error = errParam
+                testing = false
+                OAuth2Manager.pendingSession = null
+                return@collectLatest
+            }
+            val code = uri.getQueryParameter("code")
+            val state = uri.getQueryParameter("state")
+            if (code.isNullOrBlank() || state != session.state) {
+                error = "Invalid OAuth2 state or code"
+                testing = false
+                OAuth2Manager.pendingSession = null
+                return@collectLatest
+            }
+
+            testing = true
+            error = null
+            try {
+                val tokens = withContext(Dispatchers.IO) {
+                    OAuth2Manager.exchangeCodeForTokens(session, code)
+                }
+                val acc = MailAccount(
+                    displayName = displayName.trim(),
+                    email = email.trim(),
+                    imapHost = imapHost.trim(),
+                    imapPort = imapPort.toIntOrNull() ?: 993,
+                    smtpHost = smtpHost.trim(),
+                    smtpPort = smtpPort.toIntOrNull() ?: 587,
+                    smtpStartTls = startTls,
+                    authMethod = session.method,
+                    oauthClientId = session.clientId,
+                    accessToken = tokens.accessToken,
+                    refreshToken = tokens.refreshToken,
+                    tokenExpiresAt = tokens.expiresAtMillis,
+                )
+                withContext(Dispatchers.IO) {
+                    ImapSmtpClient.testConnection(null, acc)
+                }
+                OAuth2Manager.saveClientId(context, session.method, session.clientId)
+                OAuth2Manager.pendingSession = null
+                onAccountAdded(acc)
+            } catch (t: Throwable) {
+                error = t.message ?: "OAuth2 sign-in failed"
+                OAuth2Manager.pendingSession = null
+            } finally {
+                testing = false
+            }
+        }
+    }
+
+    val supportsOAuth = preset == MailProviderPreset.OUTLOOK || preset == MailProviderPreset.GMAIL
+    val providerOAuthMethod = if (preset == MailProviderPreset.OUTLOOK) {
+        AuthMethod.OAUTH2_MICROSOFT
+    } else {
+        AuthMethod.OAUTH2_GOOGLE
+    }
 
     AlertDialog(
         onDismissRequest = { if (!testing) onDismiss() },
@@ -891,6 +981,12 @@ private fun AddAccountDialog(
                             selected = preset == p,
                             onClick = {
                                 preset = p
+                                authMethod = p.defaultAuth
+                                oauthClientId = if (authMethod != AuthMethod.PASSWORD) {
+                                    OAuth2Manager.getSavedClientId(context, authMethod)
+                                } else {
+                                    ""
+                                }
                                 if (p != MailProviderPreset.CUSTOM) {
                                     imapHost = p.imapHost
                                     imapPort = p.imapPort.toString()
@@ -904,8 +1000,29 @@ private fun AddAccountDialog(
                     }
                 }
 
+                if (supportsOAuth) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FilterChip(
+                            selected = authMethod != AuthMethod.PASSWORD,
+                            onClick = {
+                                authMethod = providerOAuthMethod
+                                oauthClientId = OAuth2Manager.getSavedClientId(context, authMethod)
+                            },
+                            label = { Text(stringResource(R.string.auth_oauth2)) },
+                            leadingIcon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(16.dp)) },
+                        )
+                        FilterChip(
+                            selected = authMethod == AuthMethod.PASSWORD,
+                            onClick = { authMethod = AuthMethod.PASSWORD },
+                            label = { Text(stringResource(R.string.auth_password)) },
+                        )
+                    }
+                }
+
                 Text(
-                    stringResource(R.string.provider_hint),
+                    stringResource(
+                        if (authMethod != AuthMethod.PASSWORD) R.string.oauth2_hint else R.string.provider_hint,
+                    ),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -925,14 +1042,33 @@ private fun AddAccountDialog(
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
                     modifier = Modifier.fillMaxWidth(),
                 )
-                OutlinedTextField(
-                    value = password,
-                    onValueChange = { password = it },
-                    label = { Text(stringResource(R.string.password_app)) },
-                    singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+
+                if (authMethod == AuthMethod.PASSWORD) {
+                    OutlinedTextField(
+                        value = password,
+                        onValueChange = { password = it },
+                        label = { Text(stringResource(R.string.password_app)) },
+                        singleLine = true,
+                        visualTransformation = PasswordVisualTransformation(),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                } else {
+                    OutlinedTextField(
+                        value = oauthClientId,
+                        onValueChange = { oauthClientId = it },
+                        label = { Text(stringResource(R.string.oauth_client_id)) },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    AssistChip(
+                        onClick = {
+                            val cm = context.getSystemService(ClipboardManager::class.java)
+                            cm?.setPrimaryClip(ClipData.newPlainText("Redirect URI", OAuth2Manager.REDIRECT_URI))
+                        },
+                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp)) },
+                        label = { Text("URI: ${OAuth2Manager.REDIRECT_URI}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
+                }
 
                 if (preset == MailProviderPreset.CUSTOM) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -985,39 +1121,62 @@ private fun AddAccountDialog(
             }
         },
         confirmButton = {
-            Button(
-                enabled = !testing && email.contains('@') && password.isNotEmpty() && imapHost.isNotBlank(),
-                onClick = {
-                    val acc = MailAccount(
-                        displayName = displayName.trim(),
-                        email = email.trim(),
-                        password = password,
-                        imapHost = imapHost.trim(),
-                        imapPort = imapPort.toIntOrNull() ?: 993,
-                        smtpHost = smtpHost.trim(),
-                        smtpPort = smtpPort.toIntOrNull() ?: 465,
-                        smtpStartTls = startTls,
-                    )
-                    scope.launch {
-                        testing = true
-                        error = null
-                        try {
-                            withContext(Dispatchers.IO) {
-                                ImapSmtpClient.testConnection(acc)
+            if (authMethod == AuthMethod.PASSWORD) {
+                Button(
+                    enabled = !testing && email.contains('@') && password.isNotEmpty() && imapHost.isNotBlank(),
+                    onClick = {
+                        val acc = MailAccount(
+                            displayName = displayName.trim(),
+                            email = email.trim(),
+                            password = password,
+                            imapHost = imapHost.trim(),
+                            imapPort = imapPort.toIntOrNull() ?: 993,
+                            smtpHost = smtpHost.trim(),
+                            smtpPort = smtpPort.toIntOrNull() ?: 465,
+                            smtpStartTls = startTls,
+                            authMethod = AuthMethod.PASSWORD,
+                        )
+                        scope.launch {
+                            testing = true
+                            error = null
+                            try {
+                                withContext(Dispatchers.IO) {
+                                    ImapSmtpClient.testConnection(null, acc)
+                                }
+                                onAccountAdded(acc)
+                            } catch (t: Throwable) {
+                                error = t.message ?: "Connection failed"
+                            } finally {
+                                testing = false
                             }
-                            onAccountAdded(acc)
-                        } catch (t: Throwable) {
-                            error = t.message ?: "Connection failed"
-                        } finally {
-                            testing = false
                         }
+                    },
+                ) {
+                    if (testing) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(stringResource(R.string.test_and_save))
                     }
-                },
-            ) {
-                if (testing) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                } else {
-                    Text(stringResource(R.string.test_and_save))
+                }
+            } else {
+                Button(
+                    enabled = !testing && email.contains('@') && oauthClientId.isNotBlank(),
+                    onClick = {
+                        error = null
+                        val (authUri, _) = OAuth2Manager.startPkceAuth(authMethod, oauthClientId, email)
+                        OAuth2Manager.saveClientId(context, authMethod, oauthClientId)
+                        runCatching {
+                            context.startActivity(Intent(Intent.ACTION_VIEW, authUri))
+                        }.onFailure {
+                            error = it.message ?: "No browser available"
+                        }
+                    },
+                ) {
+                    if (testing) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(stringResource(R.string.sign_in_oauth2))
+                    }
                 }
             }
         },
@@ -1035,7 +1194,6 @@ private fun extractEmailAddress(fromHeader: String): String {
 }
 
 private fun shortenDate(dateStr: String): String {
-    // e.g. "Wed, 30 Dec 2026 18:10:00 +0100" -> "30 Dec"
     val parts = dateStr.substringAfter(',').trim().split(' ')
     return if (parts.size >= 2) "${parts[0]} ${parts[1]}" else dateStr.take(10)
 }

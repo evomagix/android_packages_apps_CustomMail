@@ -40,4 +40,9 @@
     <string name="sent_ok">Message sent</string>
     <string name="loading_message">Loading message…</string>
     <string name="no_subject">(No subject)</string>
+    <string name="auth_oauth2">OAuth2 (PKCE)</string>
+    <string name="auth_password">App password</string>
+    <string name="oauth_client_id">OAuth2 Client ID</string>
+    <string name="sign_in_oauth2">Sign in with browser</string>
+    <string name="oauth2_hint">Modern XOAUTH2 sign-in (required for Outlook/Hotmail, optional for Gmail). Register a free public Mobile client with redirect URI com.customos.mail:/oauth2redirect.</string>
 </resources>

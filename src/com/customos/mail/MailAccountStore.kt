@@ -26,24 +26,30 @@ enum class MailProviderPreset(
     val smtpHost: String,
     val smtpPort: Int,
     val smtpStartTls: Boolean,
+    val defaultAuth: AuthMethod,
 ) {
-    GMAIL("Gmail", "imap.gmail.com", 993, "smtp.gmail.com", 465, false),
-    OUTLOOK("Outlook", "outlook.office365.com", 993, "smtp.office365.com", 587, true),
-    YAHOO("Yahoo", "imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, false),
-    ICLOUD("iCloud", "imap.mail.me.com", 993, "smtp.mail.me.com", 587, true),
-    CUSTOM("IMAP/SMTP", "", 993, "", 465, false),
+    GMAIL("Gmail", "imap.gmail.com", 993, "smtp.gmail.com", 465, false, AuthMethod.PASSWORD),
+    OUTLOOK("Outlook", "outlook.office365.com", 993, "smtp.office365.com", 587, true, AuthMethod.OAUTH2_MICROSOFT),
+    YAHOO("Yahoo", "imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, false, AuthMethod.PASSWORD),
+    ICLOUD("iCloud", "imap.mail.me.com", 993, "smtp.mail.me.com", 587, true, AuthMethod.PASSWORD),
+    CUSTOM("IMAP/SMTP", "", 993, "", 465, false, AuthMethod.PASSWORD),
 }
 
 data class MailAccount(
     val id: String = UUID.randomUUID().toString(),
     val displayName: String,
     val email: String,
-    val password: String,
+    val password: String = "",
     val imapHost: String,
     val imapPort: Int = 993,
     val smtpHost: String,
     val smtpPort: Int = 465,
     val smtpStartTls: Boolean = false,
+    val authMethod: AuthMethod = AuthMethod.PASSWORD,
+    val oauthClientId: String = "",
+    val accessToken: String = "",
+    val refreshToken: String = "",
+    val tokenExpiresAt: Long = 0L,
 )
 
 data class MailHeader(
@@ -121,8 +127,12 @@ object MailAccountStore {
             val arr = JSONArray(f.readText())
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
-                val encPass = o.optString("encPassword", "")
-                val pass = runCatching { MailCrypto.decrypt(encPass) }.getOrDefault("")
+                val pass = runCatching { MailCrypto.decrypt(o.optString("encPassword", "")) }.getOrDefault("")
+                val access = runCatching { MailCrypto.decrypt(o.optString("encAccessToken", "")) }.getOrDefault("")
+                val refresh = runCatching { MailCrypto.decrypt(o.optString("encRefreshToken", "")) }.getOrDefault("")
+                val authMethod = runCatching {
+                    AuthMethod.valueOf(o.optString("authMethod", AuthMethod.PASSWORD.name))
+                }.getOrDefault(AuthMethod.PASSWORD)
                 list.add(
                     MailAccount(
                         id = o.optString("id", UUID.randomUUID().toString()),
@@ -134,6 +144,11 @@ object MailAccountStore {
                         smtpHost = o.optString("smtpHost", ""),
                         smtpPort = o.optInt("smtpPort", 465),
                         smtpStartTls = o.optBoolean("smtpStartTls", false),
+                        authMethod = authMethod,
+                        oauthClientId = o.optString("oauthClientId", ""),
+                        accessToken = access,
+                        refreshToken = refresh,
+                        tokenExpiresAt = o.optLong("tokenExpiresAt", 0L),
                     ),
                 )
             }
@@ -155,10 +170,22 @@ object MailAccountStore {
                     put("smtpHost", a.smtpHost)
                     put("smtpPort", a.smtpPort)
                     put("smtpStartTls", a.smtpStartTls)
+                    put("authMethod", a.authMethod.name)
+                    put("oauthClientId", a.oauthClientId)
+                    put("encAccessToken", runCatching { MailCrypto.encrypt(a.accessToken) }.getOrDefault(""))
+                    put("encRefreshToken", runCatching { MailCrypto.encrypt(a.refreshToken) }.getOrDefault(""))
+                    put("tokenExpiresAt", a.tokenExpiresAt)
                 },
             )
         }
         runCatching { accountsFile(context).writeText(arr.toString()) }
+    }
+
+    fun updateAccountTokens(context: Context, updatedAccount: MailAccount) {
+        val current = loadAccounts(context)
+        if (current.none { it.id == updatedAccount.id }) return
+        val next = current.map { if (it.id == updatedAccount.id) updatedAccount else it }
+        saveAccounts(context, next)
     }
 
     private fun cacheFile(context: Context, accountId: String, folderKey: String): File {

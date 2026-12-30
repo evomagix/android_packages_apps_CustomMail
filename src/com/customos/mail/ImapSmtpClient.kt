@@ -5,6 +5,7 @@
 
 package com.customos.mail
 
+import android.content.Context
 import android.util.Base64
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -38,7 +39,7 @@ object ImapSmtpClient {
 
         fun readGreeting(): String = readLineAscii()
 
-        fun command(cmd: String): Response {
+        fun command(cmd: String, respondEmptyOnContinuation: Boolean = false): Response {
             val tag = "C%03d".format(Locale.US, ++tagSeq)
             val full = "$tag $cmd\r\n"
             output.write(full.toByteArray(Charsets.UTF_8))
@@ -48,13 +49,18 @@ object ImapSmtpClient {
             val literals = mutableListOf<ByteArray>()
             while (true) {
                 val line = readLineAscii()
-                // Check for IMAP literal suffix {1234}
+                // Handle SASL error continuation '+' during AUTHENTICATE XOAUTH2
+                if (respondEmptyOnContinuation && line.startsWith("+")) {
+                    lines.add(line)
+                    output.write("\r\n".toByteArray(Charsets.US_ASCII))
+                    output.flush()
+                    continue
+                }
                 val litMatch = Regex("\\{(\\d+)\\}$").find(line)
                 if (litMatch != null) {
                     val litLen = litMatch.groupValues[1].toInt()
                     lines.add(line)
                     literals.add(readExactBytes(litLen))
-                    // Continue reading the rest of the line after the literal
                     val tail = readLineAscii()
                     if (tail.isNotEmpty()) lines.add(tail)
                     continue
@@ -101,19 +107,44 @@ object ImapSmtpClient {
         }
     }
 
-    private fun openImap(account: MailAccount): ImapSession {
+    fun ensureFreshAccount(context: Context?, account: MailAccount): MailAccount {
+        if (account.authMethod == AuthMethod.PASSWORD) return account
+        val now = System.currentTimeMillis()
+        if (account.accessToken.isNotBlank() && now < account.tokenExpiresAt - 60_000L) {
+            return account
+        }
+        val refreshed = OAuth2Manager.refreshAccessToken(account)
+        val updated = account.copy(
+            accessToken = refreshed.accessToken,
+            refreshToken = refreshed.refreshToken,
+            tokenExpiresAt = refreshed.expiresAtMillis,
+        )
+        if (context != null) {
+            MailAccountStore.updateAccountTokens(context, updated)
+        }
+        return updated
+    }
+
+    private fun openImap(context: Context?, account: MailAccount): ImapSession {
+        val fresh = ensureFreshAccount(context, account)
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val raw = Socket()
-        raw.connect(InetSocketAddress(account.imapHost.trim(), account.imapPort), TIMEOUT_MS)
-        val ssl = factory.createSocket(raw, account.imapHost.trim(), account.imapPort, true) as SSLSocket
+        raw.connect(InetSocketAddress(fresh.imapHost.trim(), fresh.imapPort), TIMEOUT_MS)
+        val ssl = factory.createSocket(raw, fresh.imapHost.trim(), fresh.imapPort, true) as SSLSocket
         ssl.soTimeout = TIMEOUT_MS
         ssl.startHandshake()
         val session = ImapSession(ssl)
         session.readGreeting()
-        val login = session.command("LOGIN ${imapQuote(account.email.trim())} ${imapQuote(account.password)}")
-        if (!login.ok) {
+
+        val authResp = if (fresh.authMethod == AuthMethod.PASSWORD) {
+            session.command("LOGIN ${imapQuote(fresh.email.trim())} ${imapQuote(fresh.password)}")
+        } else {
+            val sasl = OAuth2Manager.buildXoauth2Sasl(fresh.email, fresh.accessToken)
+            session.command("AUTHENTICATE XOAUTH2 $sasl", respondEmptyOnContinuation = true)
+        }
+        if (!authResp.ok) {
             session.close()
-            throw IllegalStateException("IMAP auth failed: ${login.statusLine}")
+            throw IllegalStateException("IMAP auth failed: ${authResp.statusLine}")
         }
         return session
     }
@@ -123,8 +154,8 @@ object ImapSmtpClient {
         return "\"$escaped\""
     }
 
-    fun testConnection(account: MailAccount) {
-        openImap(account).use { session ->
+    fun testConnection(context: Context?, account: MailAccount) {
+        openImap(context, account).use { session ->
             val noop = session.command("NOOP")
             if (!noop.ok) throw IllegalStateException(noop.statusLine)
         }
@@ -134,7 +165,6 @@ object ImapSmtpClient {
         if (folder == LogicalFolder.INBOX) return "INBOX"
         val listResp = session.command("LIST \"\" \"*\"")
         val names = listResp.lines.mapNotNull { line ->
-            // Format: * LIST (\Flags) "/" "FolderName"
             val match = Regex("^\\* LIST \\(([^)]*)\\) \"?[^\"]+\"? (.+)$", RegexOption.IGNORE_CASE).find(line)
             if (match != null) {
                 val flags = match.groupValues[1].lowercase(Locale.US)
@@ -164,8 +194,8 @@ object ImapSmtpClient {
         return fallbacks.first()
     }
 
-    fun fetchHeaders(account: MailAccount, folder: LogicalFolder): List<MailHeader> {
-        openImap(account).use { session ->
+    fun fetchHeaders(context: Context?, account: MailAccount, folder: LogicalFolder): List<MailHeader> {
+        openImap(context, account).use { session ->
             val mailbox = resolveFolderName(session, folder)
             val sel = session.command("SELECT ${imapQuote(mailbox)}")
             if (!sel.ok) return emptyList()
@@ -215,8 +245,8 @@ object ImapSmtpClient {
         }
     }
 
-    fun fetchMessageBody(account: MailAccount, folder: LogicalFolder, uid: Long): MailBody {
-        openImap(account).use { session ->
+    fun fetchMessageBody(context: Context?, account: MailAccount, folder: LogicalFolder, uid: Long): MailBody {
+        openImap(context, account).use { session ->
             val mailbox = resolveFolderName(session, folder)
             val sel = session.command("SELECT ${imapQuote(mailbox)}")
             if (!sel.ok) throw IllegalStateException("Cannot open folder $mailbox")
@@ -224,15 +254,14 @@ object ImapSmtpClient {
             if (!resp.ok || resp.literals.isEmpty()) {
                 return MailBody(plainText = "", html = null)
             }
-            // Mark as seen
             session.command("UID STORE $uid +FLAGS (\\Seen)")
             val rawBytes = resp.literals.maxByOrNull { it.size } ?: ByteArray(0)
             return MimeParser.parseMessage(rawBytes)
         }
     }
 
-    fun setFlagged(account: MailAccount, folder: LogicalFolder, uid: Long, flagged: Boolean) {
-        openImap(account).use { session ->
+    fun setFlagged(context: Context?, account: MailAccount, folder: LogicalFolder, uid: Long, flagged: Boolean) {
+        openImap(context, account).use { session ->
             val mailbox = resolveFolderName(session, folder)
             if (!session.command("SELECT ${imapQuote(mailbox)}").ok) return
             val op = if (flagged) "+FLAGS" else "-FLAGS"
@@ -240,8 +269,8 @@ object ImapSmtpClient {
         }
     }
 
-    fun setSeen(account: MailAccount, folder: LogicalFolder, uid: Long, seen: Boolean) {
-        openImap(account).use { session ->
+    fun setSeen(context: Context?, account: MailAccount, folder: LogicalFolder, uid: Long, seen: Boolean) {
+        openImap(context, account).use { session ->
             val mailbox = resolveFolderName(session, folder)
             if (!session.command("SELECT ${imapQuote(mailbox)}").ok) return
             val op = if (seen) "+FLAGS" else "-FLAGS"
@@ -249,8 +278,8 @@ object ImapSmtpClient {
         }
     }
 
-    fun deleteMessage(account: MailAccount, folder: LogicalFolder, uid: Long) {
-        openImap(account).use { session ->
+    fun deleteMessage(context: Context?, account: MailAccount, folder: LogicalFolder, uid: Long) {
+        openImap(context, account).use { session ->
             val mailbox = resolveFolderName(session, folder)
             if (!session.command("SELECT ${imapQuote(mailbox)}").ok) return
             session.command("UID STORE $uid +FLAGS (\\Deleted)")
@@ -258,18 +287,19 @@ object ImapSmtpClient {
         }
     }
 
-    // ---- SMTP Sender (SMTPS 465 + STARTTLS 587) ----
+    // ---- SMTP Sender (SMTPS 465 + STARTTLS 587 + XOAUTH2) ----
 
-    fun sendMail(account: MailAccount, to: String, subject: String, bodyText: String) {
+    fun sendMail(context: Context?, account: MailAccount, to: String, subject: String, bodyText: String) {
+        val fresh = ensureFreshAccount(context, account)
         val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
         val raw = Socket()
-        raw.connect(InetSocketAddress(account.smtpHost.trim(), account.smtpPort), TIMEOUT_MS)
+        raw.connect(InetSocketAddress(fresh.smtpHost.trim(), fresh.smtpPort), TIMEOUT_MS)
         raw.soTimeout = TIMEOUT_MS
 
-        var socket: Socket = if (account.smtpStartTls) {
+        var socket: Socket = if (fresh.smtpStartTls) {
             raw
         } else {
-            (factory.createSocket(raw, account.smtpHost.trim(), account.smtpPort, true) as SSLSocket).apply {
+            (factory.createSocket(raw, fresh.smtpHost.trim(), fresh.smtpPort, true) as SSLSocket).apply {
                 soTimeout = TIMEOUT_MS
                 startHandshake()
             }
@@ -283,10 +313,10 @@ object ImapSmtpClient {
             sendSmtpLine(output, "EHLO customos.local")
             expectSmtp(readSmtpResponse(input), 250)
 
-            if (account.smtpStartTls) {
+            if (fresh.smtpStartTls) {
                 sendSmtpLine(output, "STARTTLS")
                 expectSmtp(readSmtpResponse(input), 220)
-                val upgraded = factory.createSocket(socket, account.smtpHost.trim(), account.smtpPort, true) as SSLSocket
+                val upgraded = factory.createSocket(socket, fresh.smtpHost.trim(), fresh.smtpPort, true) as SSLSocket
                 upgraded.soTimeout = TIMEOUT_MS
                 upgraded.startHandshake()
                 socket = upgraded
@@ -296,23 +326,34 @@ object ImapSmtpClient {
                 expectSmtp(readSmtpResponse(input), 250)
             }
 
-            // AUTH PLAIN first, fallback AUTH LOGIN
-            val plainToken = Base64.encodeToString(
-                "\u0000${account.email.trim()}\u0000${account.password}".toByteArray(Charsets.UTF_8),
-                Base64.NO_WRAP,
-            )
-            sendSmtpLine(output, "AUTH PLAIN $plainToken")
-            val authResp = readSmtpResponse(input)
-            if (!authResp.startsWith("235")) {
-                sendSmtpLine(output, "AUTH LOGIN")
-                expectSmtp(readSmtpResponse(input), 334)
-                sendSmtpLine(output, Base64.encodeToString(account.email.trim().toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-                expectSmtp(readSmtpResponse(input), 334)
-                sendSmtpLine(output, Base64.encodeToString(account.password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
-                expectSmtp(readSmtpResponse(input), 235)
+            if (fresh.authMethod == AuthMethod.PASSWORD) {
+                val plainToken = Base64.encodeToString(
+                    "\u0000${fresh.email.trim()}\u0000${fresh.password}".toByteArray(Charsets.UTF_8),
+                    Base64.NO_WRAP,
+                )
+                sendSmtpLine(output, "AUTH PLAIN $plainToken")
+                val authResp = readSmtpResponse(input)
+                if (!authResp.startsWith("235")) {
+                    sendSmtpLine(output, "AUTH LOGIN")
+                    expectSmtp(readSmtpResponse(input), 334)
+                    sendSmtpLine(output, Base64.encodeToString(fresh.email.trim().toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                    expectSmtp(readSmtpResponse(input), 334)
+                    sendSmtpLine(output, Base64.encodeToString(fresh.password.toByteArray(Charsets.UTF_8), Base64.NO_WRAP))
+                    expectSmtp(readSmtpResponse(input), 235)
+                }
+            } else {
+                val sasl = OAuth2Manager.buildXoauth2Sasl(fresh.email, fresh.accessToken)
+                sendSmtpLine(output, "AUTH XOAUTH2 $sasl")
+                val authResp = readSmtpResponse(input)
+                if (authResp.startsWith("334")) {
+                    sendSmtpLine(output, "")
+                    val errResp = readSmtpResponse(input)
+                    throw IllegalStateException("SMTP XOAUTH2 failed: $errResp")
+                }
+                expectSmtp(authResp, 235)
             }
 
-            sendSmtpLine(output, "MAIL FROM:<${account.email.trim()}>")
+            sendSmtpLine(output, "MAIL FROM:<${fresh.email.trim()}>")
             expectSmtp(readSmtpResponse(input), 250)
 
             val recipients = to.split(',', ';').map { it.trim() }.filter { it.contains('@') }
@@ -330,10 +371,10 @@ object ImapSmtpClient {
 
             val rfcDate = SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss Z", Locale.US).format(Date())
             val encodedSubject = "=?UTF-8?B?${Base64.encodeToString(subject.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)}?="
-            val fromDisplay = if (account.displayName.isNotBlank()) {
-                "=?UTF-8?B?${Base64.encodeToString(account.displayName.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)}?= <${account.email.trim()}>"
+            val fromDisplay = if (fresh.displayName.isNotBlank()) {
+                "=?UTF-8?B?${Base64.encodeToString(fresh.displayName.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)}?= <${fresh.email.trim()}>"
             } else {
-                "<${account.email.trim()}>"
+                "<${fresh.email.trim()}>"
             }
             val bodyBase64 = Base64.encodeToString(bodyText.toByteArray(Charsets.UTF_8), Base64.CRLF)
 
@@ -393,8 +434,6 @@ object ImapSmtpClient {
             throw IllegalStateException("SMTP error (expected $code): $resp")
         }
     }
-
-    // ---- Header & RFC 2047 Helpers ----
 
     fun parseHeaders(raw: String): Map<String, String> {
         val map = LinkedHashMap<String, String>()
