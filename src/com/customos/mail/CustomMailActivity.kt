@@ -5,6 +5,8 @@
 
 package com.customos.mail
 
+import android.accounts.AccountManager
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -14,8 +16,10 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -528,7 +532,7 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                 }
             },
             confirmButton = {
-                TextButton(onClick = { showManageAccounts = false }) { Text("OK") }
+                TextButton(onClick = { showManageAccounts = false }) { Text(stringResource(android.R.string.ok)) }
             },
         )
     }
@@ -888,14 +892,19 @@ private fun AddAccountDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var preset by remember { mutableStateOf(MailProviderPreset.GMAIL) }
-    val systemGoogleAccounts = remember { SystemAccountAuth.listGoogleAccounts(context) }
-    var authMethod by remember { mutableStateOf(if (preset == MailProviderPreset.GMAIL && systemGoogleAccounts.isNotEmpty()) AuthMethod.SYSTEM_GOOGLE else preset.defaultAuth) }
+    var systemGoogleAccounts by remember { mutableStateOf<List<String>>(emptyList()) }
+    var authMethod by remember { mutableStateOf(preset.defaultAuth) }
+    var userChangedAuth by remember { mutableStateOf(false) }
     var displayName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
     var oauthClientId by remember {
         mutableStateOf(
-            if (authMethod != AuthMethod.PASSWORD) OAuth2Manager.getSavedClientId(context, authMethod) else "",
+            if (authMethod != AuthMethod.PASSWORD && authMethod != AuthMethod.SYSTEM_GOOGLE) {
+                OAuth2Manager.getSavedClientId(context, authMethod)
+            } else {
+                ""
+            },
         )
     }
     var imapHost by remember { mutableStateOf(preset.imapHost) }
@@ -905,6 +914,117 @@ private fun AddAccountDialog(
     var startTls by remember { mutableStateOf(preset.smtpStartTls) }
     var testing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+    var pendingConsentEmail by remember { mutableStateOf<String?>(null) }
+    var retryConsentTrigger by remember { mutableStateOf(0) }
+
+    LaunchedEffect(Unit) {
+        val loaded = withContext(Dispatchers.IO) {
+            SystemAccountAuth.listGoogleAccounts(context)
+        }
+        systemGoogleAccounts = loaded
+        if (!userChangedAuth && preset == MailProviderPreset.GMAIL && loaded.isNotEmpty()) {
+            authMethod = AuthMethod.SYSTEM_GOOGLE
+            if (email.isBlank()) {
+                email = loaded.first()
+            }
+        }
+    }
+
+    val accountPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val chosen = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty()
+            if (chosen.isNotBlank()) {
+                email = chosen
+                authMethod = AuthMethod.SYSTEM_GOOGLE
+                userChangedAuth = true
+                error = null
+                scope.launch {
+                    val refreshed = withContext(Dispatchers.IO) {
+                        SystemAccountAuth.listGoogleAccounts(context)
+                    }
+                    systemGoogleAccounts = if (refreshed.any { it.equals(chosen, ignoreCase = true) }) {
+                        refreshed
+                    } else {
+                        refreshed + chosen
+                    }
+                }
+            }
+        }
+    }
+
+    val consentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            retryConsentTrigger++
+        } else {
+            pendingConsentEmail = null
+            error = context.getString(R.string.google_consent_cancelled)
+        }
+    }
+
+    fun connectSystemGoogle(targetEmail: String, isRetry: Boolean) {
+        scope.launch {
+            testing = true
+            error = null
+            try {
+                val tokenResult = withContext(Dispatchers.IO) {
+                    SystemAccountAuth.fetchGoogleTokenInteractive(context, targetEmail)
+                }
+                when (tokenResult) {
+                    is SystemTokenResult.Success -> {
+                        val acc = MailAccount(
+                            displayName = displayName.trim(),
+                            email = tokenResult.email,
+                            imapHost = imapHost.trim(),
+                            imapPort = imapPort.toIntOrNull() ?: 993,
+                            smtpHost = smtpHost.trim(),
+                            smtpPort = smtpPort.toIntOrNull() ?: 465,
+                            smtpStartTls = startTls,
+                            authMethod = AuthMethod.SYSTEM_GOOGLE,
+                            accessToken = tokenResult.token,
+                            tokenExpiresAt = System.currentTimeMillis() + 45 * 60_000L,
+                        )
+                        withContext(Dispatchers.IO) {
+                            ImapSmtpClient.testConnection(context, acc)
+                        }
+                        pendingConsentEmail = null
+                        onAccountAdded(acc)
+                    }
+                    is SystemTokenResult.ConsentRequired -> {
+                        if (isRetry) {
+                            pendingConsentEmail = null
+                            error = context.getString(R.string.google_consent_required)
+                        } else {
+                            pendingConsentEmail = tokenResult.email
+                            runCatching {
+                                consentLauncher.launch(tokenResult.intent)
+                            }.onFailure {
+                                pendingConsentEmail = null
+                                error = it.message ?: context.getString(R.string.google_consent_required)
+                            }
+                        }
+                    }
+                }
+            } catch (t: Throwable) {
+                pendingConsentEmail = null
+                error = t.message ?: context.getString(R.string.google_sign_in_failed)
+            } finally {
+                testing = false
+            }
+        }
+    }
+
+    LaunchedEffect(retryConsentTrigger) {
+        if (retryConsentTrigger > 0) {
+            val target = pendingConsentEmail ?: email
+            if (target.isNotBlank()) {
+                connectSystemGoogle(target, isRetry = true)
+            }
+        }
+    }
 
     // Listen for OAuth2 PKCE browser callback
     LaunchedEffect(Unit) {
@@ -920,7 +1040,7 @@ private fun AddAccountDialog(
             val code = uri.getQueryParameter("code")
             val state = uri.getQueryParameter("state")
             if (code.isNullOrBlank() || state != session.state) {
-                error = "Invalid OAuth2 state or code"
+                error = context.getString(R.string.oauth2_invalid_state)
                 testing = false
                 OAuth2Manager.pendingSession = null
                 return@collectLatest
@@ -953,7 +1073,7 @@ private fun AddAccountDialog(
                 OAuth2Manager.pendingSession = null
                 onAccountAdded(acc)
             } catch (t: Throwable) {
-                error = t.message ?: "OAuth2 sign-in failed"
+                error = t.message ?: context.getString(R.string.oauth2_sign_in_failed)
                 OAuth2Manager.pendingSession = null
             } finally {
                 testing = false
@@ -982,12 +1102,13 @@ private fun AddAccountDialog(
                             selected = preset == p,
                             onClick = {
                                 preset = p
+                                userChangedAuth = true
                                 authMethod = if (p == MailProviderPreset.GMAIL && systemGoogleAccounts.isNotEmpty()) {
                                     AuthMethod.SYSTEM_GOOGLE
                                 } else {
                                     p.defaultAuth
                                 }
-                                oauthClientId = if (authMethod != AuthMethod.PASSWORD) {
+                                oauthClientId = if (authMethod != AuthMethod.PASSWORD && authMethod != AuthMethod.SYSTEM_GOOGLE) {
                                     OAuth2Manager.getSavedClientId(context, authMethod)
                                 } else {
                                     ""
@@ -1013,11 +1134,12 @@ private fun AddAccountDialog(
                                     selected = authMethod == AuthMethod.SYSTEM_GOOGLE,
                                     onClick = {
                                         authMethod = AuthMethod.SYSTEM_GOOGLE
+                                        userChangedAuth = true
                                         if (email.isBlank() && systemGoogleAccounts.isNotEmpty()) {
                                             email = systemGoogleAccounts.first()
                                         }
                                     },
-                                    label = { Text("Google (dispositivo)") },
+                                    label = { Text(stringResource(R.string.auth_system_google)) },
                                 )
                             }
                         }
@@ -1026,6 +1148,7 @@ private fun AddAccountDialog(
                                 selected = authMethod == providerOAuthMethod,
                                 onClick = {
                                     authMethod = providerOAuthMethod
+                                    userChangedAuth = true
                                     oauthClientId = OAuth2Manager.getSavedClientId(context, authMethod)
                                 },
                                 label = { Text(stringResource(R.string.auth_oauth2)) },
@@ -1035,29 +1158,66 @@ private fun AddAccountDialog(
                         item {
                             FilterChip(
                                 selected = authMethod == AuthMethod.PASSWORD,
-                                onClick = { authMethod = AuthMethod.PASSWORD },
+                                onClick = {
+                                    authMethod = AuthMethod.PASSWORD
+                                    userChangedAuth = true
+                                },
                                 label = { Text(stringResource(R.string.auth_password)) },
                             )
                         }
                     }
-                    if (authMethod == AuthMethod.SYSTEM_GOOGLE && systemGoogleAccounts.isNotEmpty()) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(systemGoogleAccounts) { gAcc ->
-                                AssistChip(
-                                    onClick = { email = gAcc },
-                                    label = { Text(gAcc) },
-                                )
+                    if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
+                        if (systemGoogleAccounts.isNotEmpty()) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                items(systemGoogleAccounts) { gAcc ->
+                                    AssistChip(
+                                        onClick = { email = gAcc },
+                                        label = { Text(gAcc) },
+                                    )
+                                }
                             }
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                error = null
+                                val pickerIntent = AccountManager.newChooseAccountIntent(
+                                    null,
+                                    null,
+                                    arrayOf("com.google"),
+                                    null,
+                                    null,
+                                    null,
+                                    null,
+                                )
+                                runCatching {
+                                    accountPickerLauncher.launch(pickerIntent)
+                                }.onFailure {
+                                    error = it.message ?: context.getString(R.string.google_sign_in_failed)
+                                }
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Icon(Icons.Rounded.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text(stringResource(R.string.choose_google_account))
                         }
                     }
                 }
 
                 Text(
                     stringResource(
-                        if (authMethod != AuthMethod.PASSWORD) R.string.oauth2_hint else R.string.provider_hint,
+                        when (authMethod) {
+                            AuthMethod.SYSTEM_GOOGLE -> R.string.system_google_hint
+                            AuthMethod.PASSWORD -> R.string.provider_hint
+                            AuthMethod.OAUTH2_MICROSOFT, AuthMethod.OAUTH2_GOOGLE -> R.string.oauth2_hint
+                        },
                     ),
                     style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
                 )
 
                 OutlinedTextField(
@@ -1076,13 +1236,7 @@ private fun AddAccountDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
-                    Text(
-                        "Inicia sesión directamente con la cuenta Google del sistema sin Client ID.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary,
-                    )
-                } else if (authMethod == AuthMethod.PASSWORD) {
+                if (authMethod == AuthMethod.PASSWORD) {
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
@@ -1091,7 +1245,7 @@ private fun AddAccountDialog(
                         visualTransformation = PasswordVisualTransformation(),
                         modifier = Modifier.fillMaxWidth(),
                     )
-                } else {
+                } else if (authMethod != AuthMethod.SYSTEM_GOOGLE) {
                     OutlinedTextField(
                         value = oauthClientId,
                         onValueChange = { oauthClientId = it },
@@ -1163,37 +1317,7 @@ private fun AddAccountDialog(
             if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
                 Button(
                     enabled = !testing && email.contains('@'),
-                    onClick = {
-                        scope.launch {
-                            testing = true
-                            error = null
-                            try {
-                                val (resolvedEmail, tok) = withContext(Dispatchers.IO) {
-                                    SystemAccountAuth.fetchGoogleTokenBlocking(context, email)
-                                }
-                                val acc = MailAccount(
-                                    displayName = displayName.trim(),
-                                    email = resolvedEmail,
-                                    imapHost = imapHost.trim(),
-                                    imapPort = imapPort.toIntOrNull() ?: 993,
-                                    smtpHost = smtpHost.trim(),
-                                    smtpPort = smtpPort.toIntOrNull() ?: 465,
-                                    smtpStartTls = startTls,
-                                    authMethod = AuthMethod.SYSTEM_GOOGLE,
-                                    accessToken = tok,
-                                    tokenExpiresAt = System.currentTimeMillis() + 45 * 60_000L,
-                                )
-                                withContext(Dispatchers.IO) {
-                                    ImapSmtpClient.testConnection(context, acc)
-                                }
-                                onAccountAdded(acc)
-                            } catch (t: Throwable) {
-                                error = t.message ?: "Google sign-in failed"
-                            } finally {
-                                testing = false
-                            }
-                        }
-                    },
+                    onClick = { connectSystemGoogle(email, isRetry = false) },
                 ) {
                     if (testing) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
@@ -1225,7 +1349,7 @@ private fun AddAccountDialog(
                                 }
                                 onAccountAdded(acc)
                             } catch (t: Throwable) {
-                                error = t.message ?: "Connection failed"
+                                error = t.message ?: context.getString(R.string.connection_failed)
                             } finally {
                                 testing = false
                             }
@@ -1248,7 +1372,7 @@ private fun AddAccountDialog(
                         runCatching {
                             context.startActivity(Intent(Intent.ACTION_VIEW, authUri))
                         }.onFailure {
-                            error = it.message ?: "No browser available"
+                            error = it.message ?: context.getString(R.string.no_browser_available)
                         }
                     },
                 ) {

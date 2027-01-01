@@ -5,9 +5,15 @@
 
 package com.customos.mail
 
+import android.accounts.Account
+import android.accounts.AccountManager
 import android.content.Context
+import android.content.Intent
 import android.net.Uri
+import android.os.Build
+import android.os.Bundle
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -210,34 +216,79 @@ object OAuth2Manager {
 }
 
 
+sealed class SystemTokenResult {
+    data class Success(val email: String, val token: String) : SystemTokenResult()
+    data class ConsentRequired(val email: String, val intent: Intent) : SystemTokenResult()
+}
+
 object SystemAccountAuth {
+    private const val TAG = "CustomMailOAuth"
     private const val GOOGLE_TYPE = "com.google"
     private const val MAIL_SCOPE = "oauth2:https://mail.google.com/"
 
     fun listGoogleAccounts(context: Context): List<String> {
-        val am = android.accounts.AccountManager.get(context)
+        val am = AccountManager.get(context)
         return runCatching { am.getAccountsByType(GOOGLE_TYPE).map { it.name } }.getOrDefault(emptyList())
     }
 
-    fun fetchGoogleTokenBlocking(context: Context, email: String): Pair<String, String> {
-        val am = android.accounts.AccountManager.get(context)
+    fun invalidateGoogleToken(context: Context, token: String) {
+        if (token.isBlank()) return
+        runCatching {
+            AccountManager.get(context).invalidateAuthToken(GOOGLE_TYPE, token)
+        }.onFailure {
+            Log.w(TAG, "invalidateAuthToken failed", it)
+        }
+    }
+
+    private fun findGoogleAccount(am: AccountManager, email: String): Account {
         val byType = runCatching { am.getAccountsByType(GOOGLE_TYPE).toList() }
-            .onFailure { android.util.Log.w("CustomMailOAuth", "getAccountsByType failed", it) }
+            .onFailure { Log.w(TAG, "getAccountsByType failed", it) }
             .getOrDefault(emptyList())
-        val all = if (byType.isNotEmpty()) byType
-        else runCatching { am.accounts.filter { it.type == GOOGLE_TYPE } }
-            .onFailure { android.util.Log.w("CustomMailOAuth", "am.accounts failed", it) }
-            .getOrDefault(emptyList())
-        android.util.Log.w("CustomMailOAuth", "Google accounts visible=${all.map { "${it.name}:${it.type}" }} target=$email")
-        val account = all.firstOrNull { it.name.equals(email.trim(), ignoreCase = true) }
-            ?: throw IllegalStateException("No system Google account found for $email")
+        val all = if (byType.isNotEmpty()) {
+            byType
+        } else {
+            runCatching { am.accounts.filter { it.type == GOOGLE_TYPE } }
+                .onFailure { Log.w(TAG, "am.accounts failed", it) }
+                .getOrDefault(emptyList())
+        }
+        return all.firstOrNull { it.name.equals(email.trim(), ignoreCase = true) }
+            ?: throw IllegalStateException("No matching system Google account found")
+    }
+
+    private fun extractConsentIntent(bundle: Bundle): Intent? {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            bundle.getParcelable(AccountManager.KEY_INTENT, Intent::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            bundle.getParcelable(AccountManager.KEY_INTENT)
+        }
+    }
+
+    fun fetchGoogleTokenInteractive(context: Context, email: String): SystemTokenResult {
+        val am = AccountManager.get(context)
+        val account = findGoogleAccount(am, email)
         val bundle = am.getAuthToken(account, MAIL_SCOPE, null, false, null, null).result
             ?: throw IllegalStateException("AccountManager returned null")
-        val token = bundle.getString(android.accounts.AccountManager.KEY_AUTHTOKEN).orEmpty()
+        val token = bundle.getString(AccountManager.KEY_AUTHTOKEN).orEmpty()
+        if (token.isNotBlank()) return SystemTokenResult.Success(account.name, token)
+        val authIntent = extractConsentIntent(bundle)
+        if (authIntent != null) return SystemTokenResult.ConsentRequired(account.name, authIntent)
+        throw IllegalStateException("Empty auth token from AccountManager")
+    }
+
+    fun fetchGoogleTokenBlocking(
+        context: Context,
+        email: String,
+        notifyAuthFailure: Boolean = true,
+    ): Pair<String, String> {
+        val am = AccountManager.get(context)
+        val account = findGoogleAccount(am, email)
+        val bundle = am.getAuthToken(account, MAIL_SCOPE, null, notifyAuthFailure, null, null).result
+            ?: throw IllegalStateException("AccountManager returned null")
+        val token = bundle.getString(AccountManager.KEY_AUTHTOKEN).orEmpty()
         if (token.isNotBlank()) return account.name to token
-        @Suppress("DEPRECATION")
-        val authIntent = bundle.getParcelable<android.content.Intent>(android.accounts.AccountManager.KEY_INTENT)
-        if (authIntent != null) throw IllegalStateException("Consent required for ${account.name}")
+        val authIntent = extractConsentIntent(bundle)
+        if (authIntent != null) throw IllegalStateException("Google account consent required")
         throw IllegalStateException("Empty auth token from AccountManager")
     }
 }

@@ -115,7 +115,14 @@ object ImapSmtpClient {
         }
         val refreshed = if (account.authMethod == AuthMethod.SYSTEM_GOOGLE) {
             val ctx = context ?: return account
-            val (_, tok) = SystemAccountAuth.fetchGoogleTokenBlocking(ctx, account.email)
+            if (account.accessToken.isNotBlank()) {
+                SystemAccountAuth.invalidateGoogleToken(ctx, account.accessToken)
+            }
+            val (_, tok) = SystemAccountAuth.fetchGoogleTokenBlocking(
+                context = ctx,
+                email = account.email,
+                notifyAuthFailure = true,
+            )
             OAuthTokenResult(tok, "", System.currentTimeMillis() + 45 * 60_000L)
         } else {
             OAuth2Manager.refreshAccessToken(account)

@@ -42,6 +42,16 @@
     <string name="no_subject">(Sin asunto)</string>
     <string name="auth_oauth2">OAuth2 (PKCE)</string>
     <string name="auth_password">Contraseña app</string>
+    <string name="auth_system_google">Google (dispositivo)</string>
+    <string name="system_google_hint">Inicia sesión directamente con la cuenta Google del sistema sin Client ID.</string>
+    <string name="choose_google_account">Elegir cuenta de Google</string>
+    <string name="google_consent_required">Se requiere autorización de la cuenta de Google.</string>
+    <string name="google_consent_cancelled">Se canceló la autorización de la cuenta de Google.</string>
+    <string name="google_sign_in_failed">Error al iniciar sesión con Google</string>
+    <string name="oauth2_invalid_state">Estado o código OAuth2 no válido</string>
+    <string name="oauth2_sign_in_failed">Error al iniciar sesión con OAuth2</string>
+    <string name="connection_failed">Error de conexión</string>
+    <string name="no_browser_available">No hay ningún navegador disponible</string>
     <string name="oauth_client_id">Client ID de OAuth2</string>
     <string name="sign_in_oauth2">Iniciar en navegador</string>
     <string name="oauth2_hint">Acceso moderno XOAUTH2 (obligatorio en Outlook/Hotmail, opcional en Gmail). Registra una app móvil pública gratuita con la URI de redirección com.customos.mail:/oauth2redirect.</string>
