@@ -113,7 +113,13 @@ object ImapSmtpClient {
         if (account.accessToken.isNotBlank() && now < account.tokenExpiresAt - 60_000L) {
             return account
         }
-        val refreshed = OAuth2Manager.refreshAccessToken(account)
+        val refreshed = if (account.authMethod == AuthMethod.SYSTEM_GOOGLE) {
+            val ctx = context ?: return account
+            val (_, tok) = SystemAccountAuth.fetchGoogleTokenBlocking(ctx, account.email)
+            OAuthTokenResult(tok, "", System.currentTimeMillis() + 45 * 60_000L)
+        } else {
+            OAuth2Manager.refreshAccessToken(account)
+        }
         val updated = account.copy(
             accessToken = refreshed.accessToken,
             refreshToken = refreshed.refreshToken,

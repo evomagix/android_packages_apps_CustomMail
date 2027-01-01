@@ -24,6 +24,7 @@ enum class AuthMethod {
     PASSWORD,
     OAUTH2_MICROSOFT,
     OAUTH2_GOOGLE,
+    SYSTEM_GOOGLE,
 }
 
 data class OAuthTokenResult(
@@ -86,12 +87,12 @@ object OAuth2Manager {
         val baseUrl = when (method) {
             AuthMethod.OAUTH2_MICROSOFT -> MS_AUTH_ENDPOINT
             AuthMethod.OAUTH2_GOOGLE -> GOOGLE_AUTH_ENDPOINT
-            AuthMethod.PASSWORD -> throw IllegalArgumentException("Not an OAuth2 method")
+            AuthMethod.PASSWORD, AuthMethod.SYSTEM_GOOGLE -> throw IllegalArgumentException("Not an OAuth2 method")
         }
         val scope = when (method) {
             AuthMethod.OAUTH2_MICROSOFT -> MS_SCOPE
             AuthMethod.OAUTH2_GOOGLE -> GOOGLE_SCOPE
-            AuthMethod.PASSWORD -> ""
+            AuthMethod.PASSWORD, AuthMethod.SYSTEM_GOOGLE -> ""
         }
 
         val builder = Uri.parse(baseUrl).buildUpon()
@@ -154,7 +155,7 @@ object OAuth2Manager {
     private fun tokenEndpoint(method: AuthMethod): String = when (method) {
         AuthMethod.OAUTH2_MICROSOFT -> MS_TOKEN_ENDPOINT
         AuthMethod.OAUTH2_GOOGLE -> GOOGLE_TOKEN_ENDPOINT
-        AuthMethod.PASSWORD -> throw IllegalArgumentException("Not an OAuth2 method")
+        AuthMethod.PASSWORD, AuthMethod.SYSTEM_GOOGLE -> throw IllegalArgumentException("Not an OAuth2 method")
     }
 
     private fun postTokenRequest(
@@ -205,5 +206,30 @@ object OAuth2Manager {
     private fun sha256Base64Url(value: String): String {
         val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.US_ASCII))
         return Base64.encodeToString(digest, Base64.URL_SAFE or Base64.NO_WRAP or Base64.NO_PADDING)
+    }
+}
+
+
+object SystemAccountAuth {
+    private const val GOOGLE_TYPE = "com.google"
+    private const val MAIL_SCOPE = "oauth2:https://mail.google.com/"
+
+    fun listGoogleAccounts(context: Context): List<String> {
+        val am = android.accounts.AccountManager.get(context)
+        return runCatching { am.getAccountsByType(GOOGLE_TYPE).map { it.name } }.getOrDefault(emptyList())
+    }
+
+    fun fetchGoogleTokenBlocking(context: Context, email: String): Pair<String, String> {
+        val am = android.accounts.AccountManager.get(context)
+        val account = am.getAccountsByType(GOOGLE_TYPE).firstOrNull { it.name.equals(email.trim(), ignoreCase = true) }
+            ?: throw IllegalStateException("No system Google account found for $email")
+        val future = am.getAuthToken(account, MAIL_SCOPE, null, true, null, null)
+        val bundle = future.result ?: throw IllegalStateException("AccountManager returned null")
+        val token = bundle.getString(android.accounts.AccountManager.KEY_AUTHTOKEN).orEmpty()
+        if (token.isBlank()) throw IllegalStateException("Empty auth token from AccountManager")
+        am.invalidateAuthToken(GOOGLE_TYPE, token)
+        val freshBundle = am.getAuthToken(account, MAIL_SCOPE, null, true, null, null).result
+        val freshToken = freshBundle?.getString(android.accounts.AccountManager.KEY_AUTHTOKEN).orEmpty().ifBlank { token }
+        return account.name to freshToken
     }
 }

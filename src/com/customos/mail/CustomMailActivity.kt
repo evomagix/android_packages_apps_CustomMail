@@ -888,7 +888,8 @@ private fun AddAccountDialog(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var preset by remember { mutableStateOf(MailProviderPreset.GMAIL) }
-    var authMethod by remember { mutableStateOf(preset.defaultAuth) }
+    val systemGoogleAccounts = remember { SystemAccountAuth.listGoogleAccounts(context) }
+    var authMethod by remember { mutableStateOf(if (preset == MailProviderPreset.GMAIL && systemGoogleAccounts.isNotEmpty()) AuthMethod.SYSTEM_GOOGLE else preset.defaultAuth) }
     var displayName by remember { mutableStateOf("") }
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
@@ -981,7 +982,11 @@ private fun AddAccountDialog(
                             selected = preset == p,
                             onClick = {
                                 preset = p
-                                authMethod = p.defaultAuth
+                                authMethod = if (p == MailProviderPreset.GMAIL && systemGoogleAccounts.isNotEmpty()) {
+                                    AuthMethod.SYSTEM_GOOGLE
+                                } else {
+                                    p.defaultAuth
+                                }
                                 oauthClientId = if (authMethod != AuthMethod.PASSWORD) {
                                     OAuth2Manager.getSavedClientId(context, authMethod)
                                 } else {
@@ -1001,21 +1006,49 @@ private fun AddAccountDialog(
                 }
 
                 if (supportsOAuth) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FilterChip(
-                            selected = authMethod != AuthMethod.PASSWORD,
-                            onClick = {
-                                authMethod = providerOAuthMethod
-                                oauthClientId = OAuth2Manager.getSavedClientId(context, authMethod)
-                            },
-                            label = { Text(stringResource(R.string.auth_oauth2)) },
-                            leadingIcon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(16.dp)) },
-                        )
-                        FilterChip(
-                            selected = authMethod == AuthMethod.PASSWORD,
-                            onClick = { authMethod = AuthMethod.PASSWORD },
-                            label = { Text(stringResource(R.string.auth_password)) },
-                        )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (preset == MailProviderPreset.GMAIL) {
+                            item {
+                                FilterChip(
+                                    selected = authMethod == AuthMethod.SYSTEM_GOOGLE,
+                                    onClick = {
+                                        authMethod = AuthMethod.SYSTEM_GOOGLE
+                                        if (email.isBlank() && systemGoogleAccounts.isNotEmpty()) {
+                                            email = systemGoogleAccounts.first()
+                                        }
+                                    },
+                                    label = { Text("Google (dispositivo)") },
+                                )
+                            }
+                        }
+                        item {
+                            FilterChip(
+                                selected = authMethod == providerOAuthMethod,
+                                onClick = {
+                                    authMethod = providerOAuthMethod
+                                    oauthClientId = OAuth2Manager.getSavedClientId(context, authMethod)
+                                },
+                                label = { Text(stringResource(R.string.auth_oauth2)) },
+                                leadingIcon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(16.dp)) },
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = authMethod == AuthMethod.PASSWORD,
+                                onClick = { authMethod = AuthMethod.PASSWORD },
+                                label = { Text(stringResource(R.string.auth_password)) },
+                            )
+                        }
+                    }
+                    if (authMethod == AuthMethod.SYSTEM_GOOGLE && systemGoogleAccounts.isNotEmpty()) {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(systemGoogleAccounts) { gAcc ->
+                                AssistChip(
+                                    onClick = { email = gAcc },
+                                    label = { Text(gAcc) },
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -1043,7 +1076,13 @@ private fun AddAccountDialog(
                     modifier = Modifier.fillMaxWidth(),
                 )
 
-                if (authMethod == AuthMethod.PASSWORD) {
+                if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
+                    Text(
+                        "Inicia sesión directamente con la cuenta Google del sistema sin Client ID.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                } else if (authMethod == AuthMethod.PASSWORD) {
                     OutlinedTextField(
                         value = password,
                         onValueChange = { password = it },
@@ -1121,7 +1160,48 @@ private fun AddAccountDialog(
             }
         },
         confirmButton = {
-            if (authMethod == AuthMethod.PASSWORD) {
+            if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
+                Button(
+                    enabled = !testing && email.contains('@'),
+                    onClick = {
+                        scope.launch {
+                            testing = true
+                            error = null
+                            try {
+                                val (resolvedEmail, tok) = withContext(Dispatchers.IO) {
+                                    SystemAccountAuth.fetchGoogleTokenBlocking(context, email)
+                                }
+                                val acc = MailAccount(
+                                    displayName = displayName.trim(),
+                                    email = resolvedEmail,
+                                    imapHost = imapHost.trim(),
+                                    imapPort = imapPort.toIntOrNull() ?: 993,
+                                    smtpHost = smtpHost.trim(),
+                                    smtpPort = smtpPort.toIntOrNull() ?: 465,
+                                    smtpStartTls = startTls,
+                                    authMethod = AuthMethod.SYSTEM_GOOGLE,
+                                    accessToken = tok,
+                                    tokenExpiresAt = System.currentTimeMillis() + 45 * 60_000L,
+                                )
+                                withContext(Dispatchers.IO) {
+                                    ImapSmtpClient.testConnection(context, acc)
+                                }
+                                onAccountAdded(acc)
+                            } catch (t: Throwable) {
+                                error = t.message ?: "Google sign-in failed"
+                            } finally {
+                                testing = false
+                            }
+                        }
+                    },
+                ) {
+                    if (testing) {
+                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                    } else {
+                        Text(stringResource(R.string.test_and_save))
+                    }
+                }
+            } else if (authMethod == AuthMethod.PASSWORD) {
                 Button(
                     enabled = !testing && email.contains('@') && password.isNotEmpty() && imapHost.isNotBlank(),
                     onClick = {
