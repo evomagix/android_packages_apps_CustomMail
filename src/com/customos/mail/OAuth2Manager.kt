@@ -221,18 +221,23 @@ object SystemAccountAuth {
 
     fun fetchGoogleTokenBlocking(context: Context, email: String): Pair<String, String> {
         val am = android.accounts.AccountManager.get(context)
-        val byType = runCatching { am.getAccountsByType(GOOGLE_TYPE).toList() }.getOrDefault(emptyList())
-        val all = if (byType.isEmpty()) runCatching { am.accounts.filter { it.type == GOOGLE_TYPE } }.getOrDefault(emptyList()) else byType
+        val byType = runCatching { am.getAccountsByType(GOOGLE_TYPE).toList() }
+            .onFailure { android.util.Log.w("CustomMailOAuth", "getAccountsByType failed", it) }
+            .getOrDefault(emptyList())
+        val all = if (byType.isNotEmpty()) byType
+        else runCatching { am.accounts.filter { it.type == GOOGLE_TYPE } }
+            .onFailure { android.util.Log.w("CustomMailOAuth", "am.accounts failed", it) }
+            .getOrDefault(emptyList())
         android.util.Log.w("CustomMailOAuth", "Google accounts visible=${all.map { "${it.name}:${it.type}" }} target=$email")
         val account = all.firstOrNull { it.name.equals(email.trim(), ignoreCase = true) }
             ?: throw IllegalStateException("No system Google account found for $email")
-        val future = am.getAuthToken(account, MAIL_SCOPE, null, true, null, null)
-        val bundle = future.result ?: throw IllegalStateException("AccountManager returned null")
+        val bundle = am.getAuthToken(account, MAIL_SCOPE, null, false, null, null).result
+            ?: throw IllegalStateException("AccountManager returned null")
         val token = bundle.getString(android.accounts.AccountManager.KEY_AUTHTOKEN).orEmpty()
-        if (token.isBlank()) throw IllegalStateException("Empty auth token from AccountManager")
-        am.invalidateAuthToken(GOOGLE_TYPE, token)
-        val freshBundle = am.getAuthToken(account, MAIL_SCOPE, null, true, null, null).result
-        val freshToken = freshBundle?.getString(android.accounts.AccountManager.KEY_AUTHTOKEN).orEmpty().ifBlank { token }
-        return account.name to freshToken
+        if (token.isNotBlank()) return account.name to token
+        @Suppress("DEPRECATION")
+        val authIntent = bundle.getParcelable<android.content.Intent>(android.accounts.AccountManager.KEY_INTENT)
+        if (authIntent != null) throw IllegalStateException("Consent required for ${account.name}")
+        throw IllegalStateException("Empty auth token from AccountManager")
     }
 }
