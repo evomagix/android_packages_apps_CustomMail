@@ -28,7 +28,7 @@ enum class MailProviderPreset(
     val smtpStartTls: Boolean,
     val defaultAuth: AuthMethod,
 ) {
-    GMAIL("Gmail", "imap.gmail.com", 993, "smtp.gmail.com", 465, false, AuthMethod.PASSWORD),
+    GMAIL("Gmail", "imap.gmail.com", 993, "smtp.gmail.com", 465, false, AuthMethod.SYSTEM_GOOGLE),
     OUTLOOK("Outlook", "outlook.office365.com", 993, "smtp.office365.com", 587, true, AuthMethod.OAUTH2_MICROSOFT),
     YAHOO("Yahoo", "imap.mail.yahoo.com", 993, "smtp.mail.yahoo.com", 465, false, AuthMethod.PASSWORD),
     ICLOUD("iCloud", "imap.mail.me.com", 993, "smtp.mail.me.com", 587, true, AuthMethod.PASSWORD),

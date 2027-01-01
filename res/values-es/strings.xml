@@ -48,6 +48,7 @@
     <string name="google_consent_required">Se requiere autorización de la cuenta de Google.</string>
     <string name="google_consent_cancelled">Se canceló la autorización de la cuenta de Google.</string>
     <string name="google_sign_in_failed">Error al iniciar sesión con Google</string>
+    <string name="google_scope_blocked_hint">Google Play Services bloqueó el acceso al correo (%1$s). Usa OAuth2 (PKCE) o una contraseña de aplicación.</string>
     <string name="oauth2_invalid_state">Estado o código OAuth2 no válido</string>
     <string name="oauth2_sign_in_failed">Error al iniciar sesión con OAuth2</string>
     <string name="connection_failed">Error de conexión</string>

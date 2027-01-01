@@ -1010,7 +1010,15 @@ private fun AddAccountDialog(
                 }
             } catch (t: Throwable) {
                 pendingConsentEmail = null
-                error = t.message ?: context.getString(R.string.google_sign_in_failed)
+                val rawMsg = t.message.orEmpty()
+                val detail = listOfNotNull(rawMsg.ifBlank { null }, t.cause?.message?.ifBlank { null }).joinToString(" ")
+                val isGmsScopeBlocked = detail.contains("UNREGISTERED_ON_API_CONSOLE", ignoreCase = true) ||
+                    detail.contains("BadAuthentication", ignoreCase = true)
+                error = if (isGmsScopeBlocked) {
+                    context.getString(R.string.google_scope_blocked_hint, rawMsg.ifBlank { detail })
+                } else {
+                    rawMsg.ifBlank { context.getString(R.string.google_sign_in_failed) }
+                }
             } finally {
                 testing = false
             }
@@ -1103,10 +1111,9 @@ private fun AddAccountDialog(
                             onClick = {
                                 preset = p
                                 userChangedAuth = true
-                                authMethod = if (p == MailProviderPreset.GMAIL && systemGoogleAccounts.isNotEmpty()) {
-                                    AuthMethod.SYSTEM_GOOGLE
-                                } else {
-                                    p.defaultAuth
+                                authMethod = p.defaultAuth
+                                if (p == MailProviderPreset.GMAIL && email.isBlank() && systemGoogleAccounts.isNotEmpty()) {
+                                    email = systemGoogleAccounts.first()
                                 }
                                 oauthClientId = if (authMethod != AuthMethod.PASSWORD && authMethod != AuthMethod.SYSTEM_GOOGLE) {
                                     OAuth2Manager.getSavedClientId(context, authMethod)
@@ -1171,7 +1178,10 @@ private fun AddAccountDialog(
                             LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 items(systemGoogleAccounts) { gAcc ->
                                     AssistChip(
-                                        onClick = { email = gAcc },
+                                        onClick = {
+                                            email = gAcc
+                                            error = null
+                                        },
                                         label = { Text(gAcc) },
                                     )
                                 }
@@ -1316,8 +1326,8 @@ private fun AddAccountDialog(
         confirmButton = {
             if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
                 Button(
-                    enabled = !testing && email.contains('@'),
-                    onClick = { connectSystemGoogle(email, isRetry = false) },
+                    enabled = !testing && email.trim().contains('@'),
+                    onClick = { connectSystemGoogle(email.trim(), isRetry = false) },
                 ) {
                     if (testing) {
                         CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)

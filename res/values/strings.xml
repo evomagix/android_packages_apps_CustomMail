@@ -48,6 +48,7 @@
     <string name="google_consent_required">Google account authorization is required.</string>
     <string name="google_consent_cancelled">Google account authorization was cancelled.</string>
     <string name="google_sign_in_failed">Google sign-in failed</string>
+    <string name="google_scope_blocked_hint">Google Play Services blocked mail access (%1$s). Use OAuth2 (PKCE) or an App password instead.</string>
     <string name="oauth2_invalid_state">Invalid OAuth2 state or code</string>
     <string name="oauth2_sign_in_failed">OAuth2 sign-in failed</string>
     <string name="connection_failed">Connection failed</string>

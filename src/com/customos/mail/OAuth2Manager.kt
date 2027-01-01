@@ -241,6 +241,7 @@ object SystemAccountAuth {
     }
 
     private fun findGoogleAccount(am: AccountManager, email: String): Account {
+        val normalized = email.trim()
         val byType = runCatching { am.getAccountsByType(GOOGLE_TYPE).toList() }
             .onFailure { Log.w(TAG, "getAccountsByType failed", it) }
             .getOrDefault(emptyList())
@@ -251,16 +252,23 @@ object SystemAccountAuth {
                 .onFailure { Log.w(TAG, "am.accounts failed", it) }
                 .getOrDefault(emptyList())
         }
-        return all.firstOrNull { it.name.equals(email.trim(), ignoreCase = true) }
-            ?: throw IllegalStateException("No matching system Google account found")
+        return all.firstOrNull { it.name.equals(normalized, ignoreCase = true) }
+            ?: if (normalized.isNotBlank()) {
+                Account(normalized, GOOGLE_TYPE)
+            } else {
+                throw IllegalStateException("No matching system Google account found")
+            }
     }
 
     private fun extractConsentIntent(bundle: Bundle): Intent? {
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val raw = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             bundle.getParcelable(AccountManager.KEY_INTENT, Intent::class.java)
         } else {
             @Suppress("DEPRECATION")
             bundle.getParcelable(AccountManager.KEY_INTENT)
+        } ?: return null
+        return Intent(raw).apply {
+            flags = flags and Intent.FLAG_ACTIVITY_NEW_TASK.inv()
         }
     }
 
