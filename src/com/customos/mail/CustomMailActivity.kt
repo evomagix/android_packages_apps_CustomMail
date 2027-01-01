@@ -5,12 +5,17 @@
 
 package com.customos.mail
 
+import android.Manifest
 import android.accounts.AccountManager
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.webkit.WebSettings
 import android.webkit.WebView
@@ -41,6 +46,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -50,17 +56,23 @@ import androidx.compose.material.icons.automirrored.rounded.Reply
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Drafts
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.MarkEmailUnread
 import androidx.compose.material.icons.rounded.Outbox
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
@@ -75,6 +87,7 @@ import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.InputChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -104,32 +117,47 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-
-private data class ComposeDraft(
-    val to: String = "",
-    val subject: String = "",
-    val body: String = "",
-)
+import java.io.File
+import java.util.Locale
 
 class CustomMailActivity : ComponentActivity() {
+    private val incomingDrafts = MutableSharedFlow<ComposeDraft>(extraBufferCapacity = 4)
+    private val incomingAccountIds = MutableSharedFlow<String>(extraBufferCapacity = 4)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
 
+        MailSyncJobService.ensureNotificationChannel(this)
+        MailSyncJobService.schedule(this)
+
         handleOAuthRedirect(intent)
         val mailtoDraft = parseMailtoIntent(intent)
+        val initialAccountId = intent?.getStringExtra(MailSyncJobService.EXTRA_ACCOUNT_ID)
         setContent {
             CustomMailTheme {
-                CustomMailApp(initialDraft = mailtoDraft)
+                CustomMailApp(
+                    initialDraft = mailtoDraft,
+                    initialAccountId = initialAccountId,
+                    incomingDrafts = incomingDrafts.asSharedFlow(),
+                    incomingAccountIds = incomingAccountIds.asSharedFlow(),
+                )
             }
         }
     }
@@ -138,6 +166,10 @@ class CustomMailActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         handleOAuthRedirect(intent)
+        parseMailtoIntent(intent)?.let { incomingDrafts.tryEmit(it) }
+        intent.getStringExtra(MailSyncJobService.EXTRA_ACCOUNT_ID)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { incomingAccountIds.tryEmit(it) }
     }
 
     private fun handleOAuthRedirect(intent: Intent?) {
@@ -148,12 +180,48 @@ class CustomMailActivity : ComponentActivity() {
     }
 
     private fun parseMailtoIntent(intent: Intent?): ComposeDraft? {
-        val data = intent?.data ?: return null
-        if (data.scheme != "mailto") return null
-        val to = data.schemeSpecificPart?.substringBefore('?')?.trim().orEmpty()
-        val subject = data.getQueryParameter("subject").orEmpty()
-        val body = data.getQueryParameter("body").orEmpty()
-        return ComposeDraft(to = to, subject = subject, body = body)
+        if (intent == null) return null
+        val data = intent.data
+        val isMailto = data?.scheme.equals("mailto", ignoreCase = true)
+        val isSendTo = intent.action == Intent.ACTION_SENDTO || intent.action == Intent.ACTION_VIEW
+        if (!isMailto && !isSendTo) return null
+        if (!isMailto && intent.getStringArrayExtra(Intent.EXTRA_EMAIL).isNullOrEmpty()) return null
+
+        var to = ""
+        var cc = ""
+        var bcc = ""
+        var subject = ""
+        var body = ""
+
+        if (isMailto && data != null) {
+            val ssp = data.schemeSpecificPart.orEmpty()
+            to = ssp.substringBefore('?').trim()
+            val rawQuery = ssp.substringAfter('?', "")
+            if (rawQuery.isNotBlank()) {
+                val parsed = Uri.parse("http://localhost/?$rawQuery")
+                cc = parsed.getQueryParameter("cc").orEmpty()
+                bcc = parsed.getQueryParameter("bcc").orEmpty()
+                subject = parsed.getQueryParameter("subject").orEmpty()
+                body = parsed.getQueryParameter("body").orEmpty()
+            }
+        }
+
+        if (to.isBlank()) {
+            to = intent.getStringArrayExtra(Intent.EXTRA_EMAIL)?.joinToString(", ").orEmpty()
+        }
+        if (cc.isBlank()) {
+            cc = intent.getStringArrayExtra(Intent.EXTRA_CC)?.joinToString(", ").orEmpty()
+        }
+        if (bcc.isBlank()) {
+            bcc = intent.getStringArrayExtra(Intent.EXTRA_BCC)?.joinToString(", ").orEmpty()
+        }
+        if (subject.isBlank()) {
+            subject = intent.getStringExtra(Intent.EXTRA_SUBJECT).orEmpty()
+        }
+        if (body.isBlank()) {
+            body = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
+        }
+        return ComposeDraft(to = to, cc = cc, bcc = bcc, subject = subject, body = body)
     }
 }
 
@@ -181,17 +249,33 @@ private fun CustomMailTheme(content: @Composable () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CustomMailApp(initialDraft: ComposeDraft?) {
+private fun CustomMailApp(
+    initialDraft: ComposeDraft?,
+    initialAccountId: String?,
+    incomingDrafts: SharedFlow<ComposeDraft>,
+    incomingAccountIds: SharedFlow<String>,
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbar = remember { SnackbarHostState() }
 
     var accounts by remember { mutableStateOf(MailAccountStore.loadAccounts(context)) }
-    var activeAccountId by remember { mutableStateOf(accounts.firstOrNull()?.id) }
+    var activeAccountId by remember {
+        mutableStateOf(
+            initialAccountId?.takeIf { id -> accounts.any { it.id == id } }
+                ?: accounts.firstOrNull()?.id,
+        )
+    }
     var selectedFolder by remember { mutableStateOf(LogicalFolder.INBOX) }
     var headers by remember { mutableStateOf<List<MailHeader>>(emptyList()) }
     var syncing by remember { mutableStateOf(false) }
+    var loadingMore by remember { mutableStateOf(false) }
+    var loadedOffset by remember { mutableStateOf(0) }
+    var hasMoreMessages by remember { mutableStateOf(false) }
+
     var searchQuery by remember { mutableStateOf("") }
+    var searchingRemote by remember { mutableStateOf(false) }
+    var remoteSearchResults by remember { mutableStateOf<List<MailHeader>?>(null) }
 
     var openedMessage by remember { mutableStateOf<MailHeader?>(null) }
     var composeDraft by remember { mutableStateOf(initialDraft) }
@@ -200,18 +284,60 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
 
     val activeAccount = accounts.firstOrNull { it.id == activeAccountId } ?: accounts.firstOrNull()
 
+    val notifPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ -> }
+
+    LaunchedEffect(accounts.size) {
+        if (accounts.isNotEmpty()) {
+            MailSyncJobService.schedule(context)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+            ) {
+                notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        } else {
+            MailSyncJobService.cancel(context)
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        incomingDrafts.collect { draft ->
+            openedMessage = null
+            composeDraft = draft
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        incomingAccountIds.collect { accId ->
+            if (accounts.any { it.id == accId }) {
+                activeAccountId = accId
+                selectedFolder = LogicalFolder.INBOX
+                openedMessage = null
+                composeDraft = null
+            }
+        }
+    }
+
     fun syncCurrentFolder() {
         val acc = activeAccount ?: return
         scope.launch {
             syncing = true
             try {
-                val fresh = withContext(Dispatchers.IO) {
-                    ImapSmtpClient.fetchHeaders(context, acc, selectedFolder)
+                val page = withContext(Dispatchers.IO) {
+                    ImapSmtpClient.fetchHeadersPage(context, acc, selectedFolder, offset = 0)
                 }
                 // Reload accounts in case OAuth2 token was refreshed
                 accounts = MailAccountStore.loadAccounts(context)
-                headers = fresh
-                MailAccountStore.saveCachedHeaders(context, acc.id, selectedFolder.name, fresh)
+                headers = page.headers
+                loadedOffset = page.nextOffset
+                hasMoreMessages = page.hasMore
+                MailAccountStore.saveCachedHeaders(context, acc.id, selectedFolder.name, page.headers)
+                if (selectedFolder == LogicalFolder.INBOX) {
+                    page.headers.maxOfOrNull { it.uid }?.let { maxUid ->
+                        MailAccountStore.setLastNotifiedUid(context, acc.id, maxUid)
+                    }
+                }
             } catch (t: Throwable) {
                 snackbar.showSnackbar(t.message ?: "Sync failed")
             } finally {
@@ -220,8 +346,58 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
         }
     }
 
+    fun loadMoreMessages() {
+        val acc = activeAccount ?: return
+        if (loadingMore || !hasMoreMessages) return
+        scope.launch {
+            loadingMore = true
+            try {
+                val page = withContext(Dispatchers.IO) {
+                    ImapSmtpClient.fetchHeadersPage(context, acc, selectedFolder, offset = loadedOffset)
+                }
+                accounts = MailAccountStore.loadAccounts(context)
+                val merged = (headers + page.headers).distinctBy { it.uid }.sortedByDescending { it.uid }
+                headers = merged
+                loadedOffset = page.nextOffset
+                hasMoreMessages = page.hasMore
+                MailAccountStore.saveCachedHeaders(context, acc.id, selectedFolder.name, merged)
+            } catch (t: Throwable) {
+                snackbar.showSnackbar(t.message ?: "Load more failed")
+            } finally {
+                loadingMore = false
+            }
+        }
+    }
+
+    fun runRemoteSearch() {
+        val acc = activeAccount ?: return
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            remoteSearchResults = null
+            return
+        }
+        scope.launch {
+            searchingRemote = true
+            try {
+                val results = withContext(Dispatchers.IO) {
+                    ImapSmtpClient.searchMessages(context, acc, selectedFolder, q)
+                }
+                accounts = MailAccountStore.loadAccounts(context)
+                remoteSearchResults = results
+            } catch (_: Throwable) {
+                // Fall back to local search silently
+                remoteSearchResults = null
+            } finally {
+                searchingRemote = false
+            }
+        }
+    }
+
     LaunchedEffect(activeAccount?.id, selectedFolder) {
         val acc = activeAccount ?: return@LaunchedEffect
+        remoteSearchResults = null
+        loadedOffset = 0
+        hasMoreMessages = false
         headers = MailAccountStore.loadCachedHeaders(context, acc.id, selectedFolder.name)
         syncCurrentFolder()
     }
@@ -268,16 +444,28 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                             runCatching { ImapSmtpClient.setSeen(context, activeAccount, selectedFolder, msg.uid, false) }
                         }
                         headers = headers.map { if (it.uid == msg.uid) it.copy(seen = false) else it }
+                        remoteSearchResults = remoteSearchResults?.map { if (it.uid == msg.uid) it.copy(seen = false) else it }
                         openedMessage = null
                     }
                 },
                 onDelete = {
                     scope.launch {
-                        withContext(Dispatchers.IO) {
-                            runCatching { ImapSmtpClient.deleteMessage(context, activeAccount, selectedFolder, msg.uid) }
+                        val movedToTrash = withContext(Dispatchers.IO) {
+                            runCatching {
+                                ImapSmtpClient.deleteMessage(context, activeAccount, selectedFolder, msg.uid)
+                            }.getOrDefault(false)
                         }
-                        headers = headers.filterNot { it.uid == msg.uid }
+                        val remaining = headers.filterNot { it.uid == msg.uid }
+                        headers = remaining
+                        remoteSearchResults = remoteSearchResults?.filterNot { it.uid == msg.uid }
+                        MailAccountStore.saveCachedHeaders(context, activeAccount.id, selectedFolder.name, remaining)
+                        MailAccountStore.deleteCachedBody(context, activeAccount.id, selectedFolder.name, msg.uid)
                         openedMessage = null
+                        snackbar.showSnackbar(
+                            context.getString(
+                                if (movedToTrash) R.string.moved_to_trash else R.string.deleted_permanently,
+                            ),
+                        )
                     }
                 },
             )
@@ -322,7 +510,15 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
         floatingActionButton = {
             if (activeAccount != null) {
                 ExtendedFloatingActionButton(
-                    onClick = { composeDraft = ComposeDraft() },
+                    onClick = {
+                        val saved = MailAccountStore.loadLocalDraft(context, activeAccount.id)
+                        if (saved != null) {
+                            composeDraft = saved
+                            scope.launch { snackbar.showSnackbar(context.getString(R.string.draft_restored)) }
+                        } else {
+                            composeDraft = ComposeDraft()
+                        }
+                    },
                     icon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
                     text = { Text(stringResource(R.string.compose)) },
                 )
@@ -376,10 +572,15 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                 }
             }
         } else {
-            val filtered = remember(headers, searchQuery) {
-                if (searchQuery.isBlank()) headers
-                else headers.filter {
-                    it.subject.contains(searchQuery, true) || it.from.contains(searchQuery, true)
+            val displayedHeaders = remember(headers, searchQuery, remoteSearchResults) {
+                when {
+                    remoteSearchResults != null -> remoteSearchResults!!
+                    searchQuery.isBlank() -> headers
+                    else -> headers.filter {
+                        it.subject.contains(searchQuery, true) ||
+                            it.from.contains(searchQuery, true) ||
+                            it.to.contains(searchQuery, true)
+                    }
                 }
             }
 
@@ -388,21 +589,59 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                     .fillMaxSize()
                     .padding(innerPadding),
             ) {
-                if (syncing) {
+                if (syncing || searchingRemote) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
 
                 OutlinedTextField(
                     value = searchQuery,
-                    onValueChange = { searchQuery = it },
+                    onValueChange = { next ->
+                        searchQuery = next
+                        if (next.isBlank()) remoteSearchResults = null
+                    },
                     placeholder = { Text(stringResource(R.string.search_mail)) },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
+                    trailingIcon = {
+                        if (searchQuery.isNotBlank()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(
+                                    onClick = { runRemoteSearch() },
+                                    enabled = !searchingRemote,
+                                ) {
+                                    Text(stringResource(R.string.search_server))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        searchQuery = ""
+                                        remoteSearchResults = null
+                                    },
+                                ) {
+                                    Icon(Icons.Rounded.Close, contentDescription = stringResource(R.string.clear_search))
+                                }
+                            }
+                        }
+                    },
                     singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                    keyboardActions = KeyboardActions(onSearch = { runRemoteSearch() }),
                     shape = RoundedCornerShape(24.dp),
                     modifier = Modifier
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
+
+                remoteSearchResults?.let { serverList ->
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        AssistChip(
+                            onClick = { remoteSearchResults = null },
+                            label = { Text(stringResource(R.string.server_search_results, serverList.size)) },
+                            trailingIcon = { Icon(Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                        )
+                    }
+                }
 
                 LazyRow(
                     contentPadding = PaddingValues(horizontal = 16.dp),
@@ -425,7 +664,7 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                     }
                 }
 
-                if (filtered.isEmpty() && !syncing) {
+                if (displayedHeaders.isEmpty() && !syncing && !searchingRemote) {
                     Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                         Text(
                             stringResource(R.string.empty_folder),
@@ -437,16 +676,20 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                         contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 4.dp, bottom = 92.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        items(filtered, key = { it.uid }) { msg ->
+                        items(displayedHeaders, key = { it.uid }) { msg ->
                             MailRowCard(
                                 header = msg,
                                 onClick = {
                                     headers = headers.map { if (it.uid == msg.uid) it.copy(seen = true) else it }
+                                    remoteSearchResults = remoteSearchResults?.map { if (it.uid == msg.uid) it.copy(seen = true) else it }
                                     openedMessage = msg.copy(seen = true)
                                 },
                                 onToggleStar = {
                                     val nextFlag = !msg.flagged
                                     headers = headers.map {
+                                        if (it.uid == msg.uid) it.copy(flagged = nextFlag) else it
+                                    }
+                                    remoteSearchResults = remoteSearchResults?.map {
                                         if (it.uid == msg.uid) it.copy(flagged = nextFlag) else it
                                     }
                                     scope.launch(Dispatchers.IO) {
@@ -456,6 +699,32 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                                     }
                                 },
                             )
+                        }
+
+                        if (hasMoreMessages && searchQuery.isBlank() && remoteSearchResults == null) {
+                            item(key = "load_more_footer") {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 8.dp),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    OutlinedButton(
+                                        onClick = { loadMoreMessages() },
+                                        enabled = !loadingMore,
+                                        shape = RoundedCornerShape(20.dp),
+                                    ) {
+                                        if (loadingMore) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                            )
+                                            Spacer(Modifier.width(8.dp))
+                                        }
+                                        Text(stringResource(R.string.load_more))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -470,6 +739,7 @@ private fun CustomMailApp(initialDraft: ComposeDraft?) {
                 val updated = accounts + newAcc
                 accounts = updated
                 MailAccountStore.saveAccounts(context, updated)
+                MailSyncJobService.schedule(context)
                 activeAccountId = newAcc.id
                 showAddAccount = false
             },
@@ -634,15 +904,56 @@ private fun MessageReaderScreen(
 ) {
     BackHandler(onBack = onBack)
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val snackbar = remember { SnackbarHostState() }
     val dark = isSystemInDarkTheme()
     var body by remember { mutableStateOf<MailBody?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var blockRemoteImages by remember { mutableStateOf(true) }
+    var selectedAttachment by remember { mutableStateOf<MailAttachment?>(null) }
+    var pendingSaveAttachment by remember { mutableStateOf<MailAttachment?>(null) }
 
-    LaunchedEffect(header.uid) {
+    val saveAttachmentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("*/*"),
+    ) { uri ->
+        val att = pendingSaveAttachment
+        pendingSaveAttachment = null
+        if (uri != null && att != null) {
+            scope.launch {
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(att.data)
+                        }
+                        true
+                    }.getOrDefault(false)
+                }
+                snackbar.showSnackbar(
+                    context.getString(if (ok) R.string.attachment_saved else R.string.attachment_save_failed),
+                )
+            }
+        }
+    }
+
+    LaunchedEffect(account.id, folder, header.uid) {
         try {
-            body = withContext(Dispatchers.IO) {
-                ImapSmtpClient.fetchMessageBody(context, account, folder, header.uid)
+            val cached = withContext(Dispatchers.IO) {
+                MailAccountStore.loadCachedBody(context, account.id, folder.name, header.uid)
+            }
+            if (cached != null) {
+                body = cached
+                if (!header.seen) {
+                    launch(Dispatchers.IO) {
+                        runCatching { ImapSmtpClient.setSeen(context, account, folder, header.uid, true) }
+                    }
+                }
+            } else {
+                val fetched = withContext(Dispatchers.IO) {
+                    ImapSmtpClient.fetchMessageBody(context, account, folder, header.uid).also {
+                        MailAccountStore.saveCachedBody(context, account.id, folder.name, header.uid, it)
+                    }
+                }
+                body = fetched
             }
         } catch (t: Throwable) {
             error = t.message ?: "Failed to load message"
@@ -650,6 +961,7 @@ private fun MessageReaderScreen(
     }
 
     Scaffold(
+        snackbarHost = { SnackbarHost(snackbar) },
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -708,6 +1020,26 @@ private fun MessageReaderScreen(
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            val attachments = body?.attachments.orEmpty()
+            if (attachments.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(attachments) { att ->
+                        AssistChip(
+                            onClick = { selectedAttachment = att },
+                            leadingIcon = { Icon(Icons.Rounded.AttachFile, null, modifier = Modifier.size(16.dp)) },
+                            label = {
+                                Text(
+                                    "${att.filename} · ${formatFileSize(att.sizeBytes)}",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                        )
+                    }
                 }
             }
 
@@ -784,6 +1116,68 @@ private fun MessageReaderScreen(
             }
         }
     }
+
+    selectedAttachment?.let { att ->
+        AlertDialog(
+            onDismissRequest = { selectedAttachment = null },
+            title = { Text(att.filename, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+            text = { Text("${att.mimeType} · ${formatFileSize(att.sizeBytes)}") },
+            confirmButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(
+                        onClick = {
+                            selectedAttachment = null
+                            scope.launch {
+                                val shareUri = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val dir = File(context.cacheDir, "attachments").apply { mkdirs() }
+                                        val safeName = att.filename.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "attachment" }
+                                        val file = File(dir, safeName)
+                                        file.writeBytes(att.data)
+                                        FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                                    }.getOrNull()
+                                }
+                                if (shareUri != null) {
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = att.mimeType.ifBlank { "*/*" }
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, att.filename))
+                                    }.onFailure {
+                                        snackbar.showSnackbar(context.getString(R.string.attachment_save_failed))
+                                    }
+                                } else {
+                                    snackbar.showSnackbar(context.getString(R.string.attachment_save_failed))
+                                }
+                            }
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Share, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.share))
+                    }
+                    Button(
+                        onClick = {
+                            pendingSaveAttachment = att
+                            selectedAttachment = null
+                            saveAttachmentLauncher.launch(att.filename)
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Download, null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text(stringResource(R.string.save))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { selectedAttachment = null }) {
+                    Text(stringResource(R.string.cancel))
+                }
+            },
+        )
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -797,11 +1191,68 @@ private fun ComposeScreen(
     BackHandler(onBack = onBack)
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var to by remember { mutableStateOf(initial.to) }
-    var subject by remember { mutableStateOf(initial.subject) }
-    var body by remember { mutableStateOf(initial.body) }
+    var to by remember(initial) { mutableStateOf(initial.to) }
+    var cc by remember(initial) { mutableStateOf(initial.cc) }
+    var bcc by remember(initial) { mutableStateOf(initial.bcc) }
+    var showCcBcc by remember(initial) { mutableStateOf(initial.cc.isNotBlank() || initial.bcc.isNotBlank()) }
+    var subject by remember(initial) { mutableStateOf(initial.subject) }
+    var body by remember(initial) { mutableStateOf(initial.body) }
+    var attachments by remember { mutableStateOf<List<MailAttachment>>(emptyList()) }
     var sending by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
+
+    val maxAttachmentBytes = 15 * 1024 * 1024
+
+    // Auto-save local draft (debounced)
+    LaunchedEffect(to, cc, bcc, subject, body) {
+        delay(400)
+        val draft = ComposeDraft(to = to, cc = cc, bcc = bcc, subject = subject, body = body)
+        withContext(Dispatchers.IO) {
+            MailAccountStore.saveLocalDraft(context, account.id, draft)
+        }
+    }
+
+    val attachLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
+        scope.launch {
+            error = null
+            val (loaded, sizeError) = withContext(Dispatchers.IO) {
+                val list = mutableListOf<MailAttachment>()
+                var tooLarge = false
+                for (uri in uris) {
+                    val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                    var name = "attachment"
+                    context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                            if (idx >= 0) {
+                                name = c.getString(idx).orEmpty().ifBlank { name }
+                            }
+                        }
+                    }
+                    val bytes = runCatching {
+                        context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    }.getOrNull() ?: continue
+                    if (bytes.size > maxAttachmentBytes) {
+                        tooLarge = true
+                        continue
+                    }
+                    list.add(MailAttachment(filename = name, mimeType = mime, data = bytes))
+                }
+                list to tooLarge
+            }
+            if (sizeError) {
+                error = context.getString(R.string.attachment_too_large)
+            }
+            if (loaded.isNotEmpty()) {
+                attachments = attachments + loaded
+            }
+        }
+    }
+
+    val canSend = !sending && (to.contains('@') || cc.contains('@') || bcc.contains('@'))
 
     Scaffold(
         topBar = {
@@ -814,14 +1265,39 @@ private fun ComposeScreen(
                 title = { Text(stringResource(R.string.compose), fontWeight = FontWeight.Bold) },
                 actions = {
                     IconButton(
-                        enabled = !sending && to.contains('@'),
+                        enabled = !sending,
+                        onClick = { attachLauncher.launch(arrayOf("*/*")) },
+                    ) {
+                        Icon(Icons.Rounded.AttachFile, contentDescription = stringResource(R.string.attach_file))
+                    }
+                    IconButton(
+                        enabled = !sending,
+                        onClick = {
+                            MailAccountStore.clearLocalDraft(context, account.id)
+                            onBack()
+                        },
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = stringResource(R.string.discard_draft))
+                    }
+                    IconButton(
+                        enabled = canSend,
                         onClick = {
                             scope.launch {
                                 sending = true
                                 error = null
                                 try {
                                     withContext(Dispatchers.IO) {
-                                        ImapSmtpClient.sendMail(context, account, to, subject, body)
+                                        ImapSmtpClient.sendMail(
+                                            context = context,
+                                            account = account,
+                                            to = to,
+                                            subject = subject,
+                                            bodyText = body,
+                                            cc = cc,
+                                            bcc = bcc,
+                                            attachments = attachments,
+                                        )
+                                        MailAccountStore.clearLocalDraft(context, account.id)
                                     }
                                     onSent()
                                 } catch (t: Throwable) {
@@ -850,11 +1326,28 @@ private fun ComposeScreen(
             if (sending) LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
 
-            Text(
-                "From: ${account.email}",
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "From: ${account.email}",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.weight(1f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                TextButton(onClick = { showCcBcc = !showCcBcc }) {
+                    Text(stringResource(R.string.show_cc_bcc))
+                    Icon(
+                        if (showCcBcc) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
             OutlinedTextField(
                 value = to,
                 onValueChange = { to = it },
@@ -864,6 +1357,26 @@ private fun ComposeScreen(
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
+            if (showCcBcc) {
+                OutlinedTextField(
+                    value = cc,
+                    onValueChange = { cc = it },
+                    label = { Text(stringResource(R.string.cc_hint)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = bcc,
+                    onValueChange = { bcc = it },
+                    label = { Text(stringResource(R.string.bcc_hint)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
+                    shape = RoundedCornerShape(18.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
             OutlinedTextField(
                 value = subject,
                 onValueChange = { subject = it },
@@ -872,6 +1385,27 @@ private fun ComposeScreen(
                 shape = RoundedCornerShape(18.dp),
                 modifier = Modifier.fillMaxWidth(),
             )
+
+            if (attachments.isNotEmpty()) {
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(attachments) { att ->
+                        InputChip(
+                            selected = false,
+                            onClick = { attachments = attachments - att },
+                            leadingIcon = { Icon(Icons.Rounded.AttachFile, null, modifier = Modifier.size(16.dp)) },
+                            label = {
+                                Text(
+                                    "${att.filename} · ${formatFileSize(att.sizeBytes)}",
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            },
+                            trailingIcon = { Icon(Icons.Rounded.Close, null, modifier = Modifier.size(16.dp)) },
+                        )
+                    }
+                }
+            }
+
             OutlinedTextField(
                 value = body,
                 onValueChange = { body = it },
@@ -1410,4 +1944,10 @@ private fun extractEmailAddress(fromHeader: String): String {
 private fun shortenDate(dateStr: String): String {
     val parts = dateStr.substringAfter(',').trim().split(' ')
     return if (parts.size >= 2) "${parts[0]} ${parts[1]}" else dateStr.take(10)
+}
+
+private fun formatFileSize(bytes: Int): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> "${bytes / 1024} KB"
+    else -> String.format(Locale.US, "%.1f MB", bytes / (1024.0 * 1024.0))
 }

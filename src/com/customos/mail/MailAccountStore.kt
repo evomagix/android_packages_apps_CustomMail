@@ -62,10 +62,43 @@ data class MailHeader(
     val flagged: Boolean,
 )
 
+data class MailAttachment(
+    val filename: String,
+    val mimeType: String,
+    val data: ByteArray,
+) {
+    val sizeBytes: Int get() = data.size
+
+    override fun equals(other: Any?): Boolean {
+        if (this === other) return true
+        if (other !is MailAttachment) return false
+        return filename == other.filename && mimeType == other.mimeType && data.contentEquals(other.data)
+    }
+
+    override fun hashCode(): Int {
+        var result = filename.hashCode()
+        result = 31 * result + mimeType.hashCode()
+        result = 31 * result + data.contentHashCode()
+        return result
+    }
+}
+
 data class MailBody(
     val plainText: String,
     val html: String?,
+    val attachments: List<MailAttachment> = emptyList(),
 )
+
+data class ComposeDraft(
+    val to: String = "",
+    val cc: String = "",
+    val bcc: String = "",
+    val subject: String = "",
+    val body: String = "",
+) {
+    fun isBlank(): Boolean =
+        to.isBlank() && cc.isBlank() && bcc.isBlank() && subject.isBlank() && body.isBlank()
+}
 
 object MailCrypto {
     private const val KEY_ALIAS = "CustomMailAesKey"
@@ -116,6 +149,9 @@ object MailCrypto {
 
 object MailAccountStore {
     private const val ACCOUNTS_FILE = "mail_accounts.json"
+    private const val SYNC_PREFS = "custom_mail_sync_prefs"
+    private const val MAX_CACHED_BODIES = 50
+    private const val MAX_CACHED_ATTACHMENT_BYTES = 4 * 1024 * 1024
 
     private fun accountsFile(context: Context): File = File(context.filesDir, ACCOUNTS_FILE)
 
@@ -233,5 +269,129 @@ object MailAccountStore {
             )
         }
         runCatching { cacheFile(context, accountId, folderKey).writeText(arr.toString()) }
+    }
+
+    private fun bodyCacheDir(context: Context): File =
+        File(context.cacheDir, "mail_bodies").apply { if (!exists()) mkdirs() }
+
+    private fun bodyCacheFile(context: Context, accountId: String, folderKey: String, uid: Long): File {
+        val safe = (accountId + "_" + folderKey).replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return File(bodyCacheDir(context), "body_${safe}_$uid.json")
+    }
+
+    fun loadCachedBody(context: Context, accountId: String, folderKey: String, uid: Long): MailBody? {
+        val f = bodyCacheFile(context, accountId, folderKey, uid)
+        if (!f.exists()) return null
+        return runCatching {
+            val o = JSONObject(f.readText())
+            val plain = o.optString("plainText", "")
+            val html = if (o.has("html") && !o.isNull("html")) o.getString("html") else null
+            val atts = mutableListOf<MailAttachment>()
+            val attArr = o.optJSONArray("attachments")
+            if (attArr != null) {
+                for (i in 0 until attArr.length()) {
+                    val ao = attArr.getJSONObject(i)
+                    val b64 = ao.optString("dataBase64", "")
+                    val bytes = if (b64.isNotEmpty()) Base64.decode(b64, Base64.DEFAULT) else ByteArray(0)
+                    atts.add(
+                        MailAttachment(
+                            filename = ao.optString("filename", "attachment"),
+                            mimeType = ao.optString("mimeType", "application/octet-stream"),
+                            data = bytes,
+                        ),
+                    )
+                }
+            }
+            MailBody(plainText = plain, html = html, attachments = atts)
+        }.getOrNull()
+    }
+
+    fun saveCachedBody(context: Context, accountId: String, folderKey: String, uid: Long, body: MailBody) {
+        runCatching {
+            val attArr = JSONArray()
+            body.attachments.forEach { att ->
+                if (att.sizeBytes <= MAX_CACHED_ATTACHMENT_BYTES) {
+                    attArr.put(
+                        JSONObject().apply {
+                            put("filename", att.filename)
+                            put("mimeType", att.mimeType)
+                            put("dataBase64", Base64.encodeToString(att.data, Base64.NO_WRAP))
+                        },
+                    )
+                }
+            }
+            val obj = JSONObject().apply {
+                put("plainText", body.plainText)
+                if (body.html != null) put("html", body.html) else put("html", JSONObject.NULL)
+                put("attachments", attArr)
+            }
+            bodyCacheFile(context, accountId, folderKey, uid).writeText(obj.toString())
+            pruneBodyCache(context)
+        }
+    }
+
+    fun deleteCachedBody(context: Context, accountId: String, folderKey: String, uid: Long) {
+        runCatching { bodyCacheFile(context, accountId, folderKey, uid).delete() }
+    }
+
+    private fun pruneBodyCache(context: Context) {
+        val files = bodyCacheDir(context).listFiles() ?: return
+        if (files.size <= MAX_CACHED_BODIES) return
+        files.sortedBy { it.lastModified() }
+            .take(files.size - MAX_CACHED_BODIES)
+            .forEach { runCatching { it.delete() } }
+    }
+
+    private fun draftFile(context: Context, accountId: String): File {
+        val safe = accountId.replace(Regex("[^A-Za-z0-9_-]"), "_")
+        return File(context.filesDir, "draft_$safe.json")
+    }
+
+    fun loadLocalDraft(context: Context, accountId: String): ComposeDraft? {
+        val f = draftFile(context, accountId)
+        if (!f.exists()) return null
+        return runCatching {
+            val o = JSONObject(f.readText())
+            ComposeDraft(
+                to = o.optString("to", ""),
+                cc = o.optString("cc", ""),
+                bcc = o.optString("bcc", ""),
+                subject = o.optString("subject", ""),
+                body = o.optString("body", ""),
+            ).takeUnless { it.isBlank() }
+        }.getOrNull()
+    }
+
+    fun saveLocalDraft(context: Context, accountId: String, draft: ComposeDraft) {
+        if (draft.isBlank()) {
+            clearLocalDraft(context, accountId)
+            return
+        }
+        val o = JSONObject().apply {
+            put("to", draft.to)
+            put("cc", draft.cc)
+            put("bcc", draft.bcc)
+            put("subject", draft.subject)
+            put("body", draft.body)
+        }
+        runCatching { draftFile(context, accountId).writeText(o.toString()) }
+    }
+
+    fun clearLocalDraft(context: Context, accountId: String) {
+        runCatching { draftFile(context, accountId).delete() }
+    }
+
+    fun getLastNotifiedUid(context: Context, accountId: String): Long {
+        val prefs = context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+        return prefs.getLong("last_uid_$accountId", 0L)
+    }
+
+    fun setLastNotifiedUid(context: Context, accountId: String, uid: Long) {
+        if (uid <= 0L) return
+        val prefs = context.getSharedPreferences(SYNC_PREFS, Context.MODE_PRIVATE)
+        val current = prefs.getLong("last_uid_$accountId", 0L)
+        if (uid > current) {
+            prefs.edit().putLong("last_uid_$accountId", uid).apply()
+        }
     }
 }

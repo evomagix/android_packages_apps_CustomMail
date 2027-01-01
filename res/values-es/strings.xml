@@ -56,4 +56,25 @@
     <string name="oauth_client_id">Client ID de OAuth2</string>
     <string name="sign_in_oauth2">Iniciar en navegador</string>
     <string name="oauth2_hint">Acceso moderno XOAUTH2 (obligatorio en Outlook/Hotmail, opcional en Gmail). Registra una app móvil pública gratuita con la URI de redirección com.customos.mail:/oauth2redirect.</string>
+    <string name="cc_hint">Cc</string>
+    <string name="bcc_hint">Cco</string>
+    <string name="show_cc_bcc">Cc / Cco</string>
+    <string name="attach_file">Adjuntar archivo</string>
+    <string name="attachments_label">Adjuntos</string>
+    <string name="attachment_too_large">El archivo adjunto supera el límite de 15 MB</string>
+    <string name="attachment_saved">Archivo adjunto guardado</string>
+    <string name="attachment_save_failed">No se pudo guardar el archivo adjunto</string>
+    <string name="save">Guardar</string>
+    <string name="share">Compartir</string>
+    <string name="discard_draft">Descartar borrador</string>
+    <string name="draft_restored">Borrador restaurado</string>
+    <string name="load_more">Cargar más</string>
+    <string name="search_server">Buscar en el servidor</string>
+    <string name="server_search_results">Resultados del servidor (%1$d)</string>
+    <string name="clear_search">Limpiar</string>
+    <string name="moved_to_trash">Movido a la Papelera</string>
+    <string name="deleted_permanently">Eliminado definitivamente</string>
+    <string name="notif_channel_new_mail">Correo nuevo</string>
+    <string name="notif_channel_new_mail_desc">Notificaciones de correos recién recibidos</string>
+    <string name="notif_new_messages_title">%1$d mensajes nuevos</string>
 </resources>
