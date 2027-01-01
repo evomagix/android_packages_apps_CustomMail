@@ -221,7 +221,10 @@ object SystemAccountAuth {
 
     fun fetchGoogleTokenBlocking(context: Context, email: String): Pair<String, String> {
         val am = android.accounts.AccountManager.get(context)
-        val account = am.getAccountsByType(GOOGLE_TYPE).firstOrNull { it.name.equals(email.trim(), ignoreCase = true) }
+        val byType = runCatching { am.getAccountsByType(GOOGLE_TYPE).toList() }.getOrDefault(emptyList())
+        val all = if (byType.isEmpty()) runCatching { am.accounts.filter { it.type == GOOGLE_TYPE } }.getOrDefault(emptyList()) else byType
+        android.util.Log.w("CustomMailOAuth", "Google accounts visible=${all.map { "${it.name}:${it.type}" }} target=$email")
+        val account = all.firstOrNull { it.name.equals(email.trim(), ignoreCase = true) }
             ?: throw IllegalStateException("No system Google account found for $email")
         val future = am.getAuthToken(account, MAIL_SCOPE, null, true, null, null)
         val bundle = future.result ?: throw IllegalStateException("AccountManager returned null")
