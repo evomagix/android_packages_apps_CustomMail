@@ -10,6 +10,8 @@ import android.accounts.AccountManager
 import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -57,8 +59,10 @@ import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Drafts
@@ -68,14 +72,19 @@ import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Inbox
 import androidx.compose.material.icons.rounded.Key
+import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.MarkEmailUnread
 import androidx.compose.material.icons.rounded.Outbox
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarBorder
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
@@ -84,6 +93,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -104,6 +114,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -120,11 +131,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -134,7 +149,11 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.net.ConnectException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.util.Locale
+import javax.net.ssl.SSLException
 
 class CustomMailActivity : ComponentActivity() {
     private val incomingDrafts = MutableSharedFlow<ComposeDraft>(extraBufferCapacity = 4)
@@ -1425,66 +1444,164 @@ private fun AddAccountDialog(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var preset by remember { mutableStateOf(MailProviderPreset.GMAIL) }
-    var systemGoogleAccounts by remember { mutableStateOf<List<String>>(emptyList()) }
-    var authMethod by remember { mutableStateOf(preset.defaultAuth) }
-    var userChangedAuth by remember { mutableStateOf(false) }
-    var displayName by remember { mutableStateOf("") }
+    val lifecycleOwner = remember(context) { context.findLifecycleOwner() }
+
     var email by remember { mutableStateOf("") }
     var password by remember { mutableStateOf("") }
-    var oauthClientId by remember {
-        mutableStateOf(
-            if (authMethod != AuthMethod.PASSWORD && authMethod != AuthMethod.SYSTEM_GOOGLE) {
-                OAuth2Manager.getSavedClientId(context, authMethod)
-            } else {
-                ""
-            },
-        )
-    }
-    var imapHost by remember { mutableStateOf(preset.imapHost) }
-    var imapPort by remember { mutableStateOf(preset.imapPort.toString()) }
-    var smtpHost by remember { mutableStateOf(preset.smtpHost) }
-    var smtpPort by remember { mutableStateOf(preset.smtpPort.toString()) }
-    var startTls by remember { mutableStateOf(preset.smtpStartTls) }
+    var passwordVisible by remember { mutableStateOf(false) }
+    var displayName by remember { mutableStateOf("") }
+    var authMethod by remember { mutableStateOf(AuthMethod.PASSWORD) }
+    var oauthClientId by remember { mutableStateOf("") }
+
+    var imapHost by remember { mutableStateOf("") }
+    var imapPort by remember { mutableStateOf("993") }
+    var smtpHost by remember { mutableStateOf("") }
+    var smtpPort by remember { mutableStateOf("465") }
+    var startTls by remember { mutableStateOf(false) }
+
+    var resolvedConfig by remember { mutableStateOf<ResolvedMailConfig?>(null) }
+    var detectingConfig by remember { mutableStateOf(false) }
+    var detectionFailed by remember { mutableStateOf(false) }
+    var showAdvanced by remember { mutableStateOf(false) }
+    var userToggledAdvanced by remember { mutableStateOf(false) }
+
+    var deviceEmails by remember { mutableStateOf<List<String>>(emptyList()) }
+    var openedAppPasswordPage by remember { mutableStateOf(false) }
+    var lastAutoPasted by remember { mutableStateOf<String?>(null) }
+    var pasteHint by remember { mutableStateOf<String?>(null) }
+    var resumeTick by remember { mutableStateOf(0) }
+
     var testing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var pendingConsentEmail by remember { mutableStateOf<String?>(null) }
     var retryConsentTrigger by remember { mutableStateOf(0) }
 
-    LaunchedEffect(Unit) {
-        val loaded = withContext(Dispatchers.IO) {
-            SystemAccountAuth.listGoogleAccounts(context)
-        }
-        systemGoogleAccounts = loaded
-        if (!userChangedAuth && preset == MailProviderPreset.GMAIL && loaded.isNotEmpty()) {
-            authMethod = AuthMethod.SYSTEM_GOOGLE
-            if (email.isBlank()) {
-                email = loaded.first()
-            }
-        }
+    fun loadDeviceEmails(): List<String> {
+        return runCatching {
+            AccountManager.get(context).accounts
+                .map { it.name.trim() }
+                .filter { it.contains('@') }
+                .distinct()
+        }.getOrDefault(emptyList())
     }
 
     val accountPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            val chosen = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty()
+            val chosen = result.data?.getStringExtra(AccountManager.KEY_ACCOUNT_NAME).orEmpty().trim()
             if (chosen.isNotBlank()) {
                 email = chosen
-                authMethod = AuthMethod.SYSTEM_GOOGLE
-                userChangedAuth = true
                 error = null
-                scope.launch {
-                    val refreshed = withContext(Dispatchers.IO) {
-                        SystemAccountAuth.listGoogleAccounts(context)
-                    }
-                    systemGoogleAccounts = if (refreshed.any { it.equals(chosen, ignoreCase = true) }) {
-                        refreshed
-                    } else {
-                        refreshed + chosen
-                    }
+                if (deviceEmails.none { it.equals(chosen, ignoreCase = true) }) {
+                    deviceEmails = deviceEmails + chosen
                 }
             }
+        }
+    }
+
+    fun launchPhoneEmailPicker() {
+        error = null
+        val loaded = loadDeviceEmails()
+        if (loaded.isNotEmpty()) {
+            deviceEmails = loaded
+        }
+        val pickerIntent = AccountManager.newChooseAccountIntent(
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+        )
+        runCatching {
+            accountPickerLauncher.launch(pickerIntent)
+        }.onFailure {
+            val fallback = loaded.firstOrNull()
+            if (fallback != null) {
+                email = fallback
+            } else {
+                error = context.getString(R.string.no_phone_email_found)
+            }
+        }
+    }
+
+    val getAccountsPermLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        launchPhoneEmailPicker()
+    }
+
+    // Silently populate device email chips if GET_ACCOUNTS is already granted
+    LaunchedEffect(Unit) {
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.GET_ACCOUNTS) == PackageManager.PERMISSION_GRANTED) {
+            deviceEmails = withContext(Dispatchers.IO) { loadDeviceEmails() }
+        }
+    }
+
+    // Debounced auto-detection of IMAP/SMTP settings via presets + Mozilla ISPDB
+    LaunchedEffect(email) {
+        val trimmed = email.trim()
+        val domain = AutoConfigResolver.extractDomain(trimmed)
+        if (domain == null) {
+            resolvedConfig = null
+            detectingConfig = false
+            detectionFailed = false
+            return@LaunchedEffect
+        }
+        delay(400)
+        detectingConfig = true
+        detectionFailed = false
+        val found = withContext(Dispatchers.IO) {
+            AutoConfigResolver.resolve(trimmed)
+        }
+        detectingConfig = false
+        if (found != null) {
+            resolvedConfig = found
+            imapHost = found.imapHost
+            imapPort = found.imapPort.toString()
+            smtpHost = found.smtpHost
+            smtpPort = found.smtpPort.toString()
+            startTls = found.smtpStartTls
+            detectionFailed = false
+            if (!userToggledAdvanced) {
+                showAdvanced = false
+            }
+        } else {
+            resolvedConfig = null
+            detectionFailed = true
+            showAdvanced = true
+        }
+    }
+
+    // Auto-detect 16-char App Password from clipboard when returning from browser
+    DisposableEffect(lifecycleOwner) {
+        if (lifecycleOwner == null) return@DisposableEffect onDispose {}
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                resumeTick++
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(resumeTick) {
+        if (resumeTick <= 0) return@LaunchedEffect
+        if (authMethod != AuthMethod.PASSWORD || resolvedConfig?.requiresAppPassword != true) return@LaunchedEffect
+        delay(220)
+        val cm = context.getSystemService(ClipboardManager::class.java)
+        val clipText = runCatching {
+            cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+        }.getOrNull()
+        val extracted = AutoConfigResolver.extractAppPasswordFromClipboard(clipText)
+        if (extracted != null && extracted != lastAutoPasted && (openedAppPasswordPage || password.isBlank())) {
+            password = extracted
+            lastAutoPasted = extracted
+            openedAppPasswordPage = false
+            pasteHint = context.getString(R.string.app_password_auto_pasted)
+            error = null
         }
     }
 
@@ -1512,9 +1629,9 @@ private fun AddAccountDialog(
                         val acc = MailAccount(
                             displayName = displayName.trim(),
                             email = tokenResult.email,
-                            imapHost = imapHost.trim(),
+                            imapHost = imapHost.trim().ifBlank { "imap.gmail.com" },
                             imapPort = imapPort.toIntOrNull() ?: 993,
-                            smtpHost = smtpHost.trim(),
+                            smtpHost = smtpHost.trim().ifBlank { "smtp.gmail.com" },
                             smtpPort = smtpPort.toIntOrNull() ?: 465,
                             smtpStartTls = startTls,
                             authMethod = AuthMethod.SYSTEM_GOOGLE,
@@ -1623,12 +1740,19 @@ private fun AddAccountDialog(
         }
     }
 
-    val supportsOAuth = preset == MailProviderPreset.OUTLOOK || preset == MailProviderPreset.GMAIL
-    val providerOAuthMethod = if (preset == MailProviderPreset.OUTLOOK) {
-        AuthMethod.OAUTH2_MICROSOFT
-    } else {
-        AuthMethod.OAUTH2_GOOGLE
+    val domain = remember(email) { AutoConfigResolver.extractDomain(email) }
+    val isMicrosoftDomain = remember(domain) {
+        domain != null && (
+            domain == "outlook.com" || domain.startsWith("outlook.") ||
+                domain == "hotmail.com" || domain.startsWith("hotmail.") ||
+                domain == "live.com" || domain.startsWith("live.") ||
+                domain == "msn.com"
+            )
     }
+    val isGoogleDomain = remember(domain) {
+        domain == "gmail.com" || domain == "googlemail.com"
+    }
+    val providerOAuthMethod = if (isMicrosoftDomain) AuthMethod.OAUTH2_MICROSOFT else AuthMethod.OAUTH2_GOOGLE
 
     AlertDialog(
         onDismissRequest = { if (!testing) onDismiss() },
@@ -1636,178 +1760,354 @@ private fun AddAccountDialog(
         text = {
             Column(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    items(MailProviderPreset.entries) { p ->
-                        FilterChip(
-                            selected = preset == p,
-                            onClick = {
-                                preset = p
-                                userChangedAuth = true
-                                authMethod = p.defaultAuth
-                                if (p == MailProviderPreset.GMAIL && email.isBlank() && systemGoogleAccounts.isNotEmpty()) {
-                                    email = systemGoogleAccounts.first()
+                // Step 1: Email address + 1-tap phone account picker
+                OutlinedTextField(
+                    value = email,
+                    onValueChange = {
+                        email = it
+                        error = null
+                    },
+                    label = { Text(stringResource(R.string.email_address)) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.Email,
+                        imeAction = ImeAction.Next,
+                    ),
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    AssistChip(
+                        onClick = {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.GET_ACCOUNTS,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                launchPhoneEmailPicker()
+                            } else {
+                                getAccountsPermLauncher.launch(Manifest.permission.GET_ACCOUNTS)
+                            }
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Rounded.AccountCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        },
+                        label = { Text(stringResource(R.string.use_phone_email)) },
+                    )
+                }
+
+                if (deviceEmails.isNotEmpty() && email.isBlank()) {
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(deviceEmails) { accEmail ->
+                            AssistChip(
+                                onClick = {
+                                    email = accEmail
+                                    error = null
+                                },
+                                label = { Text(accEmail, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                            )
+                        }
+                    }
+                }
+
+                // Auto-detection status pill
+                when {
+                    detectingConfig -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(14.dp),
+                                    strokeWidth = 2.dp,
+                                )
+                                Text(
+                                    stringResource(R.string.autoconfig_detecting),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
+                    resolvedConfig != null -> {
+                        val cfg = resolvedConfig!!
+                        val statusText = when (cfg.source) {
+                            AutoConfigSource.PRESET -> stringResource(R.string.autoconfig_detected_preset, cfg.displayName)
+                            AutoConfigSource.ISPDB -> stringResource(R.string.autoconfig_detected_ispdb)
+                            AutoConfigSource.DOMAIN_AUTOCONFIG -> stringResource(R.string.autoconfig_detected_domain, cfg.displayName)
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.CheckCircle,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    statusText,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
+                            }
+                        }
+                    }
+                    detectionFailed -> {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.errorContainer,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Warning,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onErrorContainer,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Text(
+                                    stringResource(R.string.autoconfig_not_found),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onErrorContainer,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Guided 1-tap App Password helper card
+                val cfg = resolvedConfig
+                if (authMethod == AuthMethod.PASSWORD && cfg?.requiresAppPassword == true) {
+                    val isSpanish = Locale.getDefault().language.equals("es", ignoreCase = true)
+                    val localizedHint = (if (isSpanish) cfg.hintEs else cfg.hintEn)
+                        ?.takeIf { it.isNotBlank() }
+                        ?: stringResource(R.string.app_password_default_hint)
+
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                        ),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Key,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                                Text(
+                                    stringResource(R.string.app_password_card_title, cfg.displayName),
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                )
+                            }
+                            Text(
+                                localizedHint,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            )
+                            val url = cfg.appPasswordUrl
+                            if (!url.isNullOrBlank()) {
+                                FilledTonalButton(
+                                    onClick = {
+                                        openedAppPasswordPage = true
+                                        error = null
+                                        runCatching {
+                                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                        }.onFailure {
+                                            error = context.getString(R.string.no_browser_available)
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.fillMaxWidth(),
+                                ) {
+                                    Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(stringResource(R.string.open_app_password_page))
                                 }
-                                oauthClientId = if (authMethod != AuthMethod.PASSWORD && authMethod != AuthMethod.SYSTEM_GOOGLE) {
-                                    OAuth2Manager.getSavedClientId(context, authMethod)
-                                } else {
-                                    ""
-                                }
-                                if (p != MailProviderPreset.CUSTOM) {
-                                    imapHost = p.imapHost
-                                    imapPort = p.imapPort.toString()
-                                    smtpHost = p.smtpHost
-                                    smtpPort = p.smtpPort.toString()
-                                    startTls = p.smtpStartTls
+                            }
+                        }
+                    }
+                }
+
+                // Credentials input (Password vs OAuth2 vs System Google)
+                when (authMethod) {
+                    AuthMethod.PASSWORD -> {
+                        OutlinedTextField(
+                            value = password,
+                            onValueChange = {
+                                password = it
+                                pasteHint = null
+                                error = null
+                            },
+                            label = { Text(stringResource(R.string.password_app)) },
+                            singleLine = true,
+                            visualTransformation = if (passwordVisible) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            trailingIcon = {
+                                IconButton(onClick = { passwordVisible = !passwordVisible }) {
+                                    Icon(
+                                        imageVector = if (passwordVisible) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = stringResource(
+                                            if (passwordVisible) R.string.hide_password else R.string.show_password,
+                                        ),
+                                    )
                                 }
                             },
-                            label = { Text(p.label) },
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            AssistChip(
+                                onClick = {
+                                    val cm = context.getSystemService(ClipboardManager::class.java)
+                                    val raw = runCatching {
+                                        cm?.primaryClip?.takeIf { it.itemCount > 0 }
+                                            ?.getItemAt(0)?.coerceToText(context)?.toString()
+                                    }.getOrNull()
+                                    if (raw.isNullOrBlank()) {
+                                        pasteHint = context.getString(R.string.clipboard_empty)
+                                    } else {
+                                        val cleaned = if (resolvedConfig?.requiresAppPassword == true) {
+                                            raw.trim().replace(" ", "")
+                                        } else {
+                                            raw.trim()
+                                        }
+                                        password = cleaned
+                                        lastAutoPasted = cleaned
+                                        pasteHint = context.getString(R.string.app_password_pasted)
+                                        error = null
+                                    }
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Rounded.ContentPaste,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                },
+                                label = { Text(stringResource(R.string.paste_from_clipboard)) },
+                            )
+                        }
+
+                        pasteHint?.let { hint ->
+                            Text(
+                                hint,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                    }
+                    AuthMethod.SYSTEM_GOOGLE -> {
+                        Text(
+                            stringResource(R.string.system_google_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    }
+                    AuthMethod.OAUTH2_GOOGLE, AuthMethod.OAUTH2_MICROSOFT -> {
+                        Text(
+                            stringResource(R.string.oauth2_hint),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        OutlinedTextField(
+                            value = oauthClientId,
+                            onValueChange = { oauthClientId = it },
+                            label = { Text(stringResource(R.string.oauth_client_id)) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(16.dp),
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        AssistChip(
+                            onClick = {
+                                val cm = context.getSystemService(ClipboardManager::class.java)
+                                cm?.setPrimaryClip(ClipData.newPlainText("Redirect URI", OAuth2Manager.REDIRECT_URI))
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp)) },
+                            label = { Text("URI: ${OAuth2Manager.REDIRECT_URI}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
                         )
                     }
                 }
 
-                if (supportsOAuth) {
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (preset == MailProviderPreset.GMAIL) {
-                            item {
-                                FilterChip(
-                                    selected = authMethod == AuthMethod.SYSTEM_GOOGLE,
-                                    onClick = {
-                                        authMethod = AuthMethod.SYSTEM_GOOGLE
-                                        userChangedAuth = true
-                                        if (email.isBlank() && systemGoogleAccounts.isNotEmpty()) {
-                                            email = systemGoogleAccounts.first()
-                                        }
-                                    },
-                                    label = { Text(stringResource(R.string.auth_system_google)) },
-                                )
-                            }
-                        }
-                        item {
-                            FilterChip(
-                                selected = authMethod == providerOAuthMethod,
-                                onClick = {
-                                    authMethod = providerOAuthMethod
-                                    userChangedAuth = true
-                                    oauthClientId = OAuth2Manager.getSavedClientId(context, authMethod)
-                                },
-                                label = { Text(stringResource(R.string.auth_oauth2)) },
-                                leadingIcon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(16.dp)) },
-                            )
-                        }
-                        item {
-                            FilterChip(
-                                selected = authMethod == AuthMethod.PASSWORD,
-                                onClick = {
-                                    authMethod = AuthMethod.PASSWORD
-                                    userChangedAuth = true
-                                },
-                                label = { Text(stringResource(R.string.auth_password)) },
-                            )
-                        }
-                    }
-                    if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
-                        if (systemGoogleAccounts.isNotEmpty()) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                items(systemGoogleAccounts) { gAcc ->
-                                    AssistChip(
-                                        onClick = {
-                                            email = gAcc
-                                            error = null
-                                        },
-                                        label = { Text(gAcc) },
-                                    )
-                                }
-                            }
-                        }
-                        OutlinedButton(
-                            onClick = {
-                                error = null
-                                val pickerIntent = AccountManager.newChooseAccountIntent(
-                                    null,
-                                    null,
-                                    arrayOf("com.google"),
-                                    null,
-                                    null,
-                                    null,
-                                    null,
-                                )
-                                runCatching {
-                                    accountPickerLauncher.launch(pickerIntent)
-                                }.onFailure {
-                                    error = it.message ?: context.getString(R.string.google_sign_in_failed)
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth(),
-                        ) {
-                            Icon(Icons.Rounded.AccountCircle, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(stringResource(R.string.choose_google_account))
-                        }
-                    }
-                }
-
-                Text(
-                    stringResource(
-                        when (authMethod) {
-                            AuthMethod.SYSTEM_GOOGLE -> R.string.system_google_hint
-                            AuthMethod.PASSWORD -> R.string.provider_hint
-                            AuthMethod.OAUTH2_MICROSOFT, AuthMethod.OAUTH2_GOOGLE -> R.string.oauth2_hint
-                        },
-                    ),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
-                        MaterialTheme.colorScheme.primary
-                    } else {
-                        MaterialTheme.colorScheme.onSurfaceVariant
+                // Collapsible Advanced section (IMAP/SMTP + Display Name + OAuth2)
+                TextButton(
+                    onClick = {
+                        showAdvanced = !showAdvanced
+                        userToggledAdvanced = true
                     },
-                )
-
-                OutlinedTextField(
-                    value = displayName,
-                    onValueChange = { displayName = it },
-                    label = { Text(stringResource(R.string.display_name)) },
-                    singleLine = true,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp),
                     modifier = Modifier.fillMaxWidth(),
-                )
-                OutlinedTextField(
-                    value = email,
-                    onValueChange = { email = it },
-                    label = { Text(stringResource(R.string.email_address)) },
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Email),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-
-                if (authMethod == AuthMethod.PASSWORD) {
-                    OutlinedTextField(
-                        value = password,
-                        onValueChange = { password = it },
-                        label = { Text(stringResource(R.string.password_app)) },
-                        singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
-                        modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Icon(Icons.Rounded.Settings, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        stringResource(R.string.advanced_settings_toggle),
+                        modifier = Modifier.weight(1f),
                     )
-                } else if (authMethod != AuthMethod.SYSTEM_GOOGLE) {
-                    OutlinedTextField(
-                        value = oauthClientId,
-                        onValueChange = { oauthClientId = it },
-                        label = { Text(stringResource(R.string.oauth_client_id)) },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    AssistChip(
-                        onClick = {
-                            val cm = context.getSystemService(ClipboardManager::class.java)
-                            cm?.setPrimaryClip(ClipData.newPlainText("Redirect URI", OAuth2Manager.REDIRECT_URI))
-                        },
-                        leadingIcon = { Icon(Icons.Rounded.ContentCopy, null, modifier = Modifier.size(16.dp)) },
-                        label = { Text("URI: ${OAuth2Manager.REDIRECT_URI}", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    Icon(
+                        if (showAdvanced) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
 
-                if (preset == MailProviderPreset.CUSTOM) {
+                if (showAdvanced) {
+                    OutlinedTextField(
+                        value = displayName,
+                        onValueChange = { displayName = it },
+                        label = { Text(stringResource(R.string.display_name)) },
+                        singleLine = true,
+                        shape = RoundedCornerShape(16.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         OutlinedTextField(
                             value = imapHost,
@@ -1850,6 +2150,48 @@ private fun AddAccountDialog(
                         Text(stringResource(R.string.use_starttls), style = MaterialTheme.typography.bodySmall)
                         Switch(checked = startTls, onCheckedChange = { startTls = it })
                     }
+
+                    Text(
+                        stringResource(R.string.auth_method_label),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        item {
+                            FilterChip(
+                                selected = authMethod == AuthMethod.PASSWORD,
+                                onClick = {
+                                    authMethod = AuthMethod.PASSWORD
+                                    error = null
+                                },
+                                label = { Text(stringResource(R.string.auth_password)) },
+                            )
+                        }
+                        item {
+                            FilterChip(
+                                selected = authMethod == AuthMethod.OAUTH2_GOOGLE || authMethod == AuthMethod.OAUTH2_MICROSOFT,
+                                onClick = {
+                                    authMethod = providerOAuthMethod
+                                    oauthClientId = OAuth2Manager.getSavedClientId(context, providerOAuthMethod)
+                                    error = null
+                                },
+                                label = { Text(stringResource(R.string.auth_oauth2)) },
+                                leadingIcon = { Icon(Icons.Rounded.Key, null, modifier = Modifier.size(16.dp)) },
+                            )
+                        }
+                        if (isGoogleDomain || authMethod == AuthMethod.SYSTEM_GOOGLE) {
+                            item {
+                                FilterChip(
+                                    selected = authMethod == AuthMethod.SYSTEM_GOOGLE,
+                                    onClick = {
+                                        authMethod = AuthMethod.SYSTEM_GOOGLE
+                                        error = null
+                                    },
+                                    label = { Text(stringResource(R.string.auth_system_google)) },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 error?.let {
@@ -1858,72 +2200,86 @@ private fun AddAccountDialog(
             }
         },
         confirmButton = {
-            if (authMethod == AuthMethod.SYSTEM_GOOGLE) {
-                Button(
-                    enabled = !testing && email.trim().contains('@'),
-                    onClick = { connectSystemGoogle(email.trim(), isRetry = false) },
-                ) {
-                    if (testing) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text(stringResource(R.string.test_and_save))
+            when (authMethod) {
+                AuthMethod.SYSTEM_GOOGLE -> {
+                    Button(
+                        enabled = !testing && email.trim().contains('@'),
+                        onClick = { connectSystemGoogle(email.trim(), isRetry = false) },
+                    ) {
+                        if (testing) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text(stringResource(R.string.connect_and_save))
+                        }
                     }
                 }
-            } else if (authMethod == AuthMethod.PASSWORD) {
-                Button(
-                    enabled = !testing && email.contains('@') && password.isNotEmpty() && imapHost.isNotBlank(),
-                    onClick = {
-                        val acc = MailAccount(
-                            displayName = displayName.trim(),
-                            email = email.trim(),
-                            password = password,
-                            imapHost = imapHost.trim(),
-                            imapPort = imapPort.toIntOrNull() ?: 993,
-                            smtpHost = smtpHost.trim(),
-                            smtpPort = smtpPort.toIntOrNull() ?: 465,
-                            smtpStartTls = startTls,
-                            authMethod = AuthMethod.PASSWORD,
-                        )
-                        scope.launch {
-                            testing = true
-                            error = null
-                            try {
-                                withContext(Dispatchers.IO) {
-                                    ImapSmtpClient.testConnection(null, acc)
-                                }
-                                onAccountAdded(acc)
-                            } catch (t: Throwable) {
-                                error = t.message ?: context.getString(R.string.connection_failed)
-                            } finally {
-                                testing = false
+                AuthMethod.PASSWORD -> {
+                    Button(
+                        enabled = !testing && email.trim().contains('@') && password.isNotEmpty() && imapHost.isNotBlank(),
+                        onClick = {
+                            val cleanPassword = if (resolvedConfig?.requiresAppPassword == true) {
+                                password.trim().replace(" ", "")
+                            } else {
+                                password
                             }
+                            val acc = MailAccount(
+                                displayName = displayName.trim(),
+                                email = email.trim(),
+                                password = cleanPassword,
+                                imapHost = imapHost.trim(),
+                                imapPort = imapPort.toIntOrNull() ?: 993,
+                                smtpHost = smtpHost.trim(),
+                                smtpPort = smtpPort.toIntOrNull() ?: 465,
+                                smtpStartTls = startTls,
+                                authMethod = AuthMethod.PASSWORD,
+                            )
+                            scope.launch {
+                                testing = true
+                                error = null
+                                try {
+                                    withContext(Dispatchers.IO) {
+                                        ImapSmtpClient.testConnection(null, acc)
+                                    }
+                                    onAccountAdded(acc)
+                                } catch (t: Throwable) {
+                                    error = translateConnectionError(
+                                        context = context,
+                                        throwable = t,
+                                        resolvedConfig = resolvedConfig,
+                                        imapHost = imapHost.trim(),
+                                    )
+                                } finally {
+                                    testing = false
+                                }
+                            }
+                        },
+                    ) {
+                        if (testing) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text(stringResource(R.string.connect_and_save))
                         }
-                    },
-                ) {
-                    if (testing) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text(stringResource(R.string.test_and_save))
                     }
                 }
-            } else {
-                Button(
-                    enabled = !testing && email.contains('@') && oauthClientId.isNotBlank(),
-                    onClick = {
-                        error = null
-                        val (authUri, _) = OAuth2Manager.startPkceAuth(authMethod, oauthClientId, email)
-                        OAuth2Manager.saveClientId(context, authMethod, oauthClientId)
-                        runCatching {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, authUri))
-                        }.onFailure {
-                            error = it.message ?: context.getString(R.string.no_browser_available)
+                AuthMethod.OAUTH2_GOOGLE, AuthMethod.OAUTH2_MICROSOFT -> {
+                    Button(
+                        enabled = !testing && email.trim().contains('@') && oauthClientId.isNotBlank(),
+                        onClick = {
+                            error = null
+                            val (authUri, _) = OAuth2Manager.startPkceAuth(authMethod, oauthClientId, email)
+                            OAuth2Manager.saveClientId(context, authMethod, oauthClientId)
+                            runCatching {
+                                context.startActivity(Intent(Intent.ACTION_VIEW, authUri))
+                            }.onFailure {
+                                error = it.message ?: context.getString(R.string.no_browser_available)
+                            }
+                        },
+                    ) {
+                        if (testing) {
+                            CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                        } else {
+                            Text(stringResource(R.string.sign_in_oauth2))
                         }
-                    },
-                ) {
-                    if (testing) {
-                        CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                    } else {
-                        Text(stringResource(R.string.sign_in_oauth2))
                     }
                 }
             }
@@ -1934,6 +2290,52 @@ private fun AddAccountDialog(
             }
         },
     )
+}
+
+private fun Context.findLifecycleOwner(): LifecycleOwner? {
+    var ctx: Context? = this
+    while (ctx is ContextWrapper) {
+        if (ctx is LifecycleOwner) return ctx
+        ctx = ctx.baseContext
+    }
+    return ctx as? LifecycleOwner
+}
+
+private fun translateConnectionError(
+    context: Context,
+    throwable: Throwable,
+    resolvedConfig: ResolvedMailConfig?,
+    imapHost: String,
+): String {
+    val raw = listOfNotNull(throwable.message, throwable.cause?.message).joinToString(" ")
+    val isAuthFailure = raw.contains("AUTHENTICATIONFAILED", ignoreCase = true) ||
+        raw.contains("Invalid credentials", ignoreCase = true) ||
+        raw.contains("Application-specific password", ignoreCase = true) ||
+        raw.contains("IMAP auth failed", ignoreCase = true) ||
+        raw.contains("LOGIN failed", ignoreCase = true) ||
+        raw.contains("WebLoginRequired", ignoreCase = true) ||
+        raw.contains("AUTHORIZATIONFAILED", ignoreCase = true)
+
+    return when {
+        isAuthFailure -> {
+            if (resolvedConfig?.requiresAppPassword == true) {
+                context.getString(R.string.error_app_password_required, resolvedConfig.displayName)
+            } else {
+                context.getString(R.string.error_auth_failed)
+            }
+        }
+        throwable is UnknownHostException || throwable.cause is UnknownHostException -> {
+            context.getString(R.string.error_host_unreachable, imapHost.ifBlank { "IMAP" })
+        }
+        throwable is SocketTimeoutException || throwable is ConnectException ||
+            throwable.cause is SocketTimeoutException || throwable.cause is ConnectException -> {
+            context.getString(R.string.error_connection_timeout)
+        }
+        throwable is SSLException || throwable.cause is SSLException -> {
+            context.getString(R.string.error_ssl_failed)
+        }
+        else -> raw.ifBlank { context.getString(R.string.connection_failed) }
+    }
 }
 
 private fun extractEmailAddress(fromHeader: String): String {
